@@ -1,4 +1,5 @@
 const { pool } = require('../config/db');
+const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
 const { parseCoordinates } = require('../utils/locationUtils');
 const { getISTDate, toIST } = require('../utils/timeUtils');
 
@@ -99,7 +100,7 @@ const buildAttendanceStatusCte = (districtCd, blockCd, attendanceDate) => {
 // GET /api/admin/dashboard-counts
 const getDashboardCounts = async (req, res) => {
   try {
-    const [schoolsRes, vtpRes, deoRes, vtStaffRes, vtTradeRes] = await Promise.all([
+    const [schoolsRes, vtpRes, deoRes, vtStaffRes, vtTradeRes, vtSummary] = await Promise.all([
       pool.query('SELECT COUNT(*) AS count FROM mst_schools where vtp = 1'),
       pool.query('SELECT COUNT(*) AS count FROM vtp'),
       pool.query('SELECT COUNT(*) AS count FROM mst_deo'),
@@ -110,6 +111,7 @@ const getDashboardCounts = async (req, res) => {
         ) AS count
         FROM vt_staff_details
       `),
+      getVtDashboardSummary({ role: 'admin' }),
     ]);
 
     return res.status(200).json({
@@ -121,6 +123,7 @@ const getDashboardCounts = async (req, res) => {
         total_deo: parseInt(deoRes.rows[0].count, 10),
         total_vt_staff: parseInt(vtStaffRes.rows[0].count, 10),
         total_trades: parseInt(vtTradeRes.rows[0].count, 10),
+        vt_summary: vtSummary,
       },
     });
   } catch (error) {

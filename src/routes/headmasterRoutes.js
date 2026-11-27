@@ -13,12 +13,14 @@ const {
   getVtList,
   markVtAttendance, 
   updateVtAttendance,
+  getDashboardCounts,
 } = require('../controllers/headmasterController');
 const { authenticate, authorize } = require('../middleware/authMiddleware');
 const { createAttendanceStatusHandlers, markCurrentDayAbsent } = require('../controllers/attendanceStatusController');
 const headmasterAttendance = createAttendanceStatusHandlers('headmaster');
 
 const router = Router();
+router.get('/dashboard-counts', authenticate, authorize('attendance:create_others'), getDashboardCounts);
 router.get('/attendance-status', authenticate, authorize('attendance:create_others'), headmasterAttendance.getStatus);
 router.get('/attendance-status/vts', authenticate, authorize('attendance:create_others'), headmasterAttendance.getVts);
 router.patch('/attendance-status/vts/:userId/mark-absent', authenticate, authorize('attendance:create_others'), markCurrentDayAbsent);

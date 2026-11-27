@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const Leave = require('../models/Leave');
 const { pool } = require('../config/db');
+const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
 const { approveCancellationLayer } = require('../services/leaveCancellationService');
 
 const VTP_ROLE_NAME = 'vocational_teacher_provider';
@@ -230,17 +231,20 @@ const getVtpDashboardCounts = async (req, res) => {
     if (!req.user.vtp_id) {
       return res.status(400).json({ status: false, message: 'Your account is not linked to a VTP ID.' });
     }
-    const result = await pool.query(`
+    const [result, vtSummary] = await Promise.all([pool.query(`
       SELECT
         COUNT(DISTINCT udise_code) FILTER (WHERE udise_code IS NOT NULL)::int AS total_schools,
         COUNT(*)::int AS total_vts,
         COUNT(DISTINCT LOWER(TRIM(trade))) FILTER (WHERE NULLIF(TRIM(trade), '') IS NOT NULL)::int AS total_trades
       FROM vt_staff_details
       WHERE TRIM(vtp_id) = TRIM($1::text)
-    `, [String(req.user.vtp_id)]);
+    `, [String(req.user.vtp_id)]), getVtDashboardSummary({ role: 'vtp', vtpId: req.user.vtp_id })]);
     return res.json({
       status: true,
-      data: result.rows[0] || { total_schools: 0, total_vts: 0, total_trades: 0 },
+      data: {
+        ...(result.rows[0] || { total_schools: 0, total_vts: 0, total_trades: 0 }),
+        vt_summary: vtSummary,
+      },
     });
   } catch (error) {
     console.error('getVtpDashboardCounts error:', error.message);

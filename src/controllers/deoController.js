@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const User = require('../models/User');
+const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
 
 const getPaginationParams = (query, defaultLimit = 10, maxLimit = 100) => {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
@@ -155,6 +156,7 @@ const getDeoDashboardCounts = async (req, res) => {
     }
 
     const districtCd = deo.district_cd;
+    const vtSummary = await getVtDashboardSummary({ role: 'deo', districtCd });
 
     const schoolsResult = await pool.query(
       'SELECT COUNT(*) AS count FROM mst_schools WHERE vtp = 1 AND district_cd = $1',
@@ -163,12 +165,14 @@ const getDeoDashboardCounts = async (req, res) => {
     const totalSchools = parseInt(schoolsResult.rows[0].count, 10);
 
     const vtsResult = await pool.query(`
-      SELECT COUNT(*) AS count
+      SELECT COUNT(DISTINCT v.id)::int AS total_vts,
+        COUNT(DISTINCT LOWER(TRIM(v.vtp_name))) FILTER (WHERE NULLIF(TRIM(v.vtp_name), '') IS NOT NULL)::int AS total_vtps,
+        COUNT(DISTINCT LOWER(TRIM(v.trade))) FILTER (WHERE NULLIF(TRIM(v.trade), '') IS NOT NULL)::int AS total_trades
       FROM vt_staff_details v
       JOIN mst_schools s ON v.udise_code = s.udise_sch_code
       WHERE s.vtp = 1 AND s.district_cd = $1
     `, [districtCd]);
-    const totalVts = parseInt(vtsResult.rows[0].count, 10);
+    const totalVts = Number(vtsResult.rows[0].total_vts || 0);
 
     const reportsResult = await pool.query(`
       SELECT r.deo_approval_status, COUNT(*) AS count
@@ -204,6 +208,9 @@ const getDeoDashboardCounts = async (req, res) => {
       data: {
         total_schools: totalSchools,
         total_vts: totalVts,
+        total_vtps: Number(vtsResult.rows[0].total_vtps || 0),
+        total_trades: Number(vtsResult.rows[0].total_trades || 0),
+        vt_summary: vtSummary,
         reports: {
           month: currentMonth,
           year: currentYear,

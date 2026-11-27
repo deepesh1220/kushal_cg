@@ -3,6 +3,23 @@ const Headmaster = require('../models/Headmaster');
 const { pool } = require('../config/db');
 const Leave = require('../models/Leave');
 const { approveCancellationLayer } = require('../services/leaveCancellationService');
+const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
+
+const getDashboardCounts = async (req, res) => {
+  try {
+    if (!req.user.udise_code) {
+      return res.status(400).json({ status: false, message: 'Your account is not linked to a school UDISE code.' });
+    }
+    const vtSummary = await getVtDashboardSummary({
+      role: 'headmaster',
+      udiseCode: req.user.udise_code,
+    });
+    return res.json({ status: true, data: { vt_summary: vtSummary } });
+  } catch (error) {
+    console.error('getHeadmasterDashboardCounts error:', error.message);
+    return res.status(500).json({ status: false, message: 'Unable to load Principal dashboard counts.' });
+  }
+};
 
 // ─── GET  /api/headmaster/:teacher_code ───────────────────────────────────────
 const getHeadmaster = async (req, res, next) => {
@@ -628,6 +645,7 @@ const updateVtAttendance = async (req, res, next) => {
 
 module.exports = {
 
+  getDashboardCounts,
   getHeadmaster,
   createHeadmaster,
   updateHeadmaster,
