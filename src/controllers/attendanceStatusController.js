@@ -37,8 +37,21 @@ const parseOptionalCode = (value, name) => {
   return code;
 };
 
+const parseAttendanceDate = (value) => {
+  const date = String(value || getISTDate()).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw Object.assign(new Error('A valid date in YYYY-MM-DD format is required.'), { statusCode: 400 });
+  }
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date || date > getISTDate()) {
+    throw Object.assign(new Error('A valid attendance date on or before today is required.'), { statusCode: 400 });
+  }
+  return date;
+};
+
 const buildCte = (scope, query) => {
-  const params = [];
+  const attendanceDate = parseAttendanceDate(query.date);
+  const params = [attendanceDate];
   const filters = [];
   const add = (value, expression) => { params.push(value); filters.push(expression.replace('?', `$${params.length}`)); };
   if (scope.role === 'vtp') add(scope.vtpId, `TRIM(COALESCE(u.vtp_id::text, v.vtp_id::text, '')) = TRIM(?::text)`);
@@ -49,6 +62,7 @@ const buildCte = (scope, query) => {
   const blockCd = scope.role === 'headmaster' ? null : parseOptionalCode(query.block_cd, 'block_cd');
   if (scope.role === 'vtp' && districtCd) add(districtCd, 's.district_cd = ?');
   if (blockCd) add(blockCd, 's.block_cd = ?');
+  const attendanceDateParam = '$1';
 
   const cte = `WITH eligible_vts AS (
     SELECT DISTINCT ON (u.id) u.id AS user_id, u.name, u.email, v.teacher_code, s.udise_sch_code,
@@ -61,12 +75,15 @@ const buildCte = (scope, query) => {
     ORDER BY u.id
   ), daily_status AS (
     SELECT ev.*, COALESCE(ar.status, 'absent') AS attendance_status
-    FROM eligible_vts ev LEFT JOIN attendance_records ar ON ar.user_id = ev.user_id AND ar.date = CURRENT_DATE
+    FROM eligible_vts ev LEFT JOIN attendance_records ar ON ar.user_id = ev.user_id AND ar.date = ${attendanceDateParam}::date
   )`;
-  return { cte, params, districtCd, blockCd };
+  return { cte, params, districtCd, blockCd, attendanceDate };
 };
 
-const groupColumns = (scope, districtCd, blockCd) => {
+const groupColumns = (scope, districtCd, blockCd, groupBy) => {
+  if (scope.role === 'vtp' && groupBy === 'school') {
+    return { code: 'udise_sch_code::text', name: `COALESCE(NULLIF(TRIM(school_name), ''), udise_sch_code::text)`, type: 'school' };
+  }
   if (scope.role === 'headmaster' || blockCd) return { code: 'udise_sch_code::text', name: `COALESCE(NULLIF(TRIM(school_name), ''), udise_sch_code::text)`, type: 'school' };
   if (scope.role === 'deo' || districtCd) return { code: 'block_cd::text', name: `COALESCE(NULLIF(TRIM(block_name), ''), 'Unknown Block')`, type: 'block' };
   return { code: 'district_cd::text', name: `COALESCE(NULLIF(TRIM(district_name), ''), 'Unknown District')`, type: 'district' };
@@ -81,8 +98,12 @@ const createAttendanceStatusHandlers = (role) => ({
   getStatus: async (req, res) => {
     try {
       const scope = await resolveScope(req, role);
-      const { cte, params, districtCd, blockCd } = buildCte(scope, req.query);
-      const group = groupColumns(scope, districtCd, blockCd);
+      const requestedGroupBy = String(req.query.group_by || '').trim().toLowerCase();
+      if (requestedGroupBy && !(role === 'vtp' && requestedGroupBy === 'school')) {
+        return res.status(400).json({ status: false, message: 'group_by must be school for VTP attendance.' });
+      }
+      const { cte, params, districtCd, blockCd, attendanceDate } = buildCte(scope, req.query);
+      const group = groupColumns(scope, districtCd, blockCd, requestedGroupBy);
       const [countsResult, chartResult] = await Promise.all([
         pool.query(`${cte} SELECT COUNT(*)::int total_vts,
           COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.present})::int total_present,
@@ -90,14 +111,25 @@ const createAttendanceStatusHandlers = (role) => ({
           COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.on_leave})::int on_leave,
           COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.on_duty})::int on_duty FROM daily_status`, params),
         pool.query(`${cte} SELECT ${group.code} code, ${group.name} name, COUNT(*)::int total_vts,
-          COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.present})::int present
+          COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.present})::int present,
+          COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.absent})::int absent,
+          COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.on_leave})::int on_leave,
+          COUNT(*) FILTER (WHERE ${STATUS_CONDITIONS.on_duty})::int on_duty
           FROM daily_status GROUP BY ${group.code}, ${group.name} ORDER BY ${group.name}`, params),
       ]);
       const rows = chartResult.rows;
       return res.json({ status: true, message: 'Attendance status fetched successfully.', data: {
-        as_of_date: getISTDate(),
+        as_of_date: attendanceDate,
         filters: { district_cd: districtCd, block_cd: blockCd }, counts: countsResult.rows[0],
-        chart: { group_by: group.type, categories: rows.map(x => x.name), total_vts: rows.map(x => x.total_vts), present: rows.map(x => x.present) },
+        chart: {
+          group_by: group.type,
+          categories: rows.map((row) => row.name),
+          total_vts: rows.map((row) => row.total_vts),
+          present: rows.map((row) => row.present),
+          absent: rows.map((row) => row.absent),
+          on_leave: rows.map((row) => row.on_leave),
+          on_duty: rows.map((row) => row.on_duty),
+        },
       }});
     } catch (error) { return sendError(res, error, 'fetching attendance status'); }
   },
@@ -143,7 +175,7 @@ const createAttendanceStatusHandlers = (role) => ({
 const markCurrentDayAbsent = async (req, res) => {
   try {
     if (req.user?.role_name !== 'headmaster') {
-      return res.status(403).json({ status: false, message: 'Only Principle users can mark a VT absent.' });
+      return res.status(403).json({ status: false, message: 'Only Principal users can mark a VT absent.' });
     }
     const userId = Number.parseInt(req.params.userId, 10);
     if (!Number.isInteger(userId) || userId <= 0) {
@@ -154,7 +186,7 @@ const markCurrentDayAbsent = async (req, res) => {
       INSERT INTO attendance_records
         (user_id, date, status, check_in_time, check_out_time, remarks, marked_by)
       SELECT u.id, (NOW() AT TIME ZONE 'Asia/Kolkata')::date, 'absent', NULL, NULL,
-        'Marked absent by Principle for the current date.', $1
+        'Marked absent by Principal for the current date.', $1
       FROM users u
       JOIN roles r ON r.id = u.role_id AND r.name = 'vocational_teacher'
       LEFT JOIN vt_staff_details v ON v.id = u.vt_staff_id

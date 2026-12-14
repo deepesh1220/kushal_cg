@@ -81,7 +81,7 @@ const upsertRegularizationAttendance = async (request) => {
   await pool.query(`
     INSERT INTO attendance_records
       (user_id, date, status, check_in_time, check_out_time, remarks)
-    VALUES ($1, $2, 'present', (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata'), (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata'), 'Regularization Auto-approved by Principle & VTP')
+    VALUES ($1, $2, 'present', (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata'), (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata'), 'Regularization Auto-approved by Principal & VTP')
     ON CONFLICT (user_id, date) DO UPDATE SET
       status = 'present',
       check_in_time = EXCLUDED.check_in_time,

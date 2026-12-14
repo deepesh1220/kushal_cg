@@ -30,6 +30,10 @@ const authenticate = async (req, res, next) => {
       return res.status(403).json({ status: 'error', message: 'Account is inactive.' });
     }
 
+    if (['headmaster', 'deo', 'admin', 'super_admin'].includes(user.role_name) && decoded.auth_method !== 'sso') {
+      return res.status(401).json({ status: 'error', code: 'SSO_REQUIRED', message: 'Please sign in through VSK SSO.' });
+    }
+
     // Fetch effective permissions via model
     const permissions = await User.getEffectivePermissions(user.role_id, user.id);
     user.permissions  = permissions;

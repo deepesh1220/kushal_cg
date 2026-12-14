@@ -35,7 +35,7 @@ const upsertRegularizedAttendance = async (reg, markedBy) => {
   await pool.query(`
     INSERT INTO attendance_records
       (user_id, date, status, check_in_time, check_out_time, remarks, marked_by)
-    VALUES ($1, $2, 'present', (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata'), (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata'), 'VT Status Regularized by Principle & VTP', $5)
+    VALUES ($1, $2, 'present', (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata'), (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata'), 'VT Status Regularized by Principal & VTP', $5)
     ON CONFLICT (user_id, date) DO UPDATE SET
       status = 'present',
       check_in_time = EXCLUDED.check_in_time,
@@ -250,15 +250,15 @@ const approveRegularization = async (req, res) => {
     } else if (reg.regularization_approved === true) {
       await pool.query(`DELETE FROM attendance_records
         WHERE user_id = $1 AND date = $2
-          AND remarks IN ('VT Status Regularized by Headmaster & VTP', 'VT Status Regularized by Principle & VTP')`,
+          AND remarks IN ('VT Status Regularized by Headmaster & VTP', 'VT Status Regularized by Principal & VTP', 'VT Status Regularized by Principle & VTP')`,
       [reg.user_id, reg.date]);
     }
 
     const message = updated.regularization_approved
-      ? 'Regularization request fully approved (Principle + VTP). Attendance updated.'
+      ? 'Regularization request fully approved (Principal + VTP). Attendance updated.'
       : status === 'rejected'
-        ? 'Regularization request rejected by Principle.'
-        : 'Regularization request approved by Principle. Awaiting VTP approval.';
+        ? 'Regularization request rejected by Principal.'
+        : 'Regularization request approved by Principal. Awaiting VTP approval.';
     return res.status(200).json({ status: true, message, data: updated });
   } catch (error) {
     console.error('approveRegularization error:', error.message);
@@ -409,14 +409,14 @@ const actionRegularizationByVtp = async (req, res) => {
     else if (reg.regularization_approved === true) {
       await pool.query(`DELETE FROM attendance_records
         WHERE user_id = $1 AND date = $2
-          AND remarks IN ('VT Status Regularized by Headmaster & VTP', 'VT Status Regularized by Principle & VTP')`,
+          AND remarks IN ('VT Status Regularized by Headmaster & VTP', 'VT Status Regularized by Principal & VTP', 'VT Status Regularized by Principle & VTP')`,
       [reg.user_id, reg.date]);
     }
     const message = updated.regularization_approved
-      ? 'Regularization request fully approved (Principle + VTP). Attendance updated.'
+      ? 'Regularization request fully approved (Principal + VTP). Attendance updated.'
       : status === 'rejected'
         ? 'Regularization request rejected by VTP.'
-        : 'Regularization request approved by VTP. Awaiting Principle approval.';
+        : 'Regularization request approved by VTP. Awaiting Principal approval.';
     return res.status(200).json({ status: true, message, data: updated });
   } catch (error) {
     console.error('actionRegularizationByVtp error:', error.message);

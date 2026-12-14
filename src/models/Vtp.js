@@ -4,10 +4,10 @@ class Vtp {
   // ─── Find VTP by email ──────────────────────────────────────────────────────
   static async findByEmail(email) {
     const query = `
-      SELECT id, vc_name, vtp_name, mobile,
+      SELECT id, vc_name, vtp_name, mobile, vtp_id,
              email, status, created_at, updated_at
       FROM vtp
-      WHERE email = $1
+      WHERE LOWER(TRIM(email)) = LOWER(TRIM($1))
       LIMIT 1
     `;
     const result = await pool.query(query, [email]);

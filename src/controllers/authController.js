@@ -1,4 +1,6 @@
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const axios = require('axios');
 const path = require('path');
 const User = require('../models/User');
 const Role = require('../models/Role');
@@ -24,6 +26,317 @@ const { extractDescriptorFromFile, encryptDescriptor } = require('../utils/faceU
 
 const VT_ROLE_NAME = 'vocational_teacher';
 const VTP_ROLE_NAME = 'vocational_teacher_provider';
+const SSO_ONLY_ROLES = new Set(['headmaster', 'deo', 'admin', 'super_admin']);
+
+const normalizeSsoRole = (value) => String(value || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+
+const createSsoError = (message, statusCode = 403, code = 'SSO_ACCESS_DENIED') =>
+  Object.assign(new Error(message), { statusCode, code });
+
+const findSsoLocalUserByEmail = async (email) => {
+  if (!email) return null;
+  const result = await pool.query(`
+    SELECT u.id, u.name, u.email, u.phone, u.is_active, u.profile_photo, u.udise_code,
+      r.id AS role_id, r.name AS role_name
+    FROM users u
+    JOIN roles r ON r.id = u.role_id
+    WHERE LOWER(TRIM(u.email)) = LOWER(TRIM($1))
+    LIMIT 1
+  `, [email]);
+  return result.rows[0] || null;
+};
+
+const findSsoLocalUserByPhone = async (phone) => {
+  if (!phone) return null;
+  const user = await User.findByPhone(String(phone));
+  if (!user) return null;
+  return User.findById(user.id);
+};
+
+const createSsoLocalUser = async ({ name, email, phone, roleName, udiseCode = null, vtpId = null }) => {
+  const role = await Role.findByName(roleName);
+  if (!role) throw createSsoError('The matching portal role is not configured.', 500, 'SSO_ROLE_NOT_CONFIGURED');
+
+  const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 12);
+  const created = await User.create({
+    name: name || roleName,
+    email,
+    phone: phone || null,
+    password_hash: passwordHash,
+    role_id: role.id,
+    udise_code: udiseCode,
+    vtp_id: vtpId,
+    is_active: true,
+  });
+  return User.findById(created.id);
+};
+
+const profileValue = (profile, ...keys) => {
+  for (const key of keys) {
+    if (profile?.[key] !== undefined && profile[key] !== null && String(profile[key]).trim()) {
+      return String(profile[key]).trim();
+    }
+  }
+  return '';
+};
+
+const createSsoLocalEmail = (roleName, identityKey) => {
+  const identityHash = crypto.createHash('sha256')
+    .update(String(identityKey).trim().toLowerCase())
+    .digest('hex')
+    .slice(0, 24);
+  return `vsk-${roleName}-${identityHash}@sso.local`;
+};
+
+const resolvePrincipalSsoUser = async (profile, identityType) => {
+  const teacherCode = profileValue(profile, 'teacher_code', 'teacherCode', 'code', 'username');
+  const email = profileValue(profile, 'email');
+  const phone = profileValue(profile, 'phone', 'mobile');
+  if (!teacherCode && !email && !phone) {
+    throw createSsoError('The SSO account is not linked to a Principal record.');
+  }
+
+  const principalResult = await pool.query(`
+    SELECT * FROM headmasters
+    WHERE ($1::text <> '' AND UPPER(TRIM(teacher_code)) = UPPER(TRIM($1)))
+       OR ($2::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($2)))
+       OR ($3::text <> '' AND mobile::text = $3)
+    ORDER BY CASE WHEN $1::text <> '' AND UPPER(TRIM(teacher_code)) = UPPER(TRIM($1)) THEN 0 ELSE 1 END
+    LIMIT 1
+  `, [teacherCode, email, phone]);
+  const principal = principalResult.rows[0];
+  if (!principal) throw createSsoError('The SSO account is not linked to a Principal record.');
+
+  const udiseCode = String(principal.udise_code || '').trim();
+  if (!udiseCode) throw createSsoError('Your school is not mapped to this Principal account.', 403, 'SCHOOL_NOT_MAPPED');
+
+  const vtResult = await pool.query(`
+    SELECT 1 FROM vt_staff_details
+    WHERE CAST(udise_code AS text) = $1
+      AND is_active = TRUE
+    LIMIT 1
+  `, [udiseCode]);
+  if (!vtResult.rowCount) {
+    throw createSsoError('Principal login is available only for schools with an active VT.', 403, 'SCHOOL_HAS_NO_ACTIVE_VT');
+  }
+
+  let user = await findSsoLocalUserByEmail(principal.email);
+  if (!user) user = await findSsoLocalUserByPhone(principal.mobile);
+  if (user && (user.role_name !== 'headmaster' || String(user.udise_code || '') !== udiseCode)) {
+    throw createSsoError('The Principal account is linked to a conflicting portal profile.', 403, 'SSO_PROFILE_MISMATCH');
+  }
+  if (!user) {
+    user = await createSsoLocalUser({
+      name: principal.t_name,
+      email: principal.email || `${principal.teacher_code}@headmaster.local`,
+      phone: principal.mobile,
+      roleName: 'headmaster',
+      udiseCode: principal.udise_code,
+    });
+  }
+  if (!user?.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
+
+  return {
+    user,
+    details: {
+      teacher_code: principal.teacher_code,
+      school_name: principal.school_name,
+      block_name: principal.block_name,
+      district_name: principal.district_name,
+    },
+    roleName: 'headmaster',
+    identityType,
+  };
+};
+
+const resolveDeoSsoUser = async (profile) => {
+  const email = profileValue(profile, 'email');
+  const phone = profileValue(profile, 'phone', 'mobile');
+  if (!email && !phone) throw createSsoError('The SSO account is not linked to a DEO record.');
+
+  const deoResult = await pool.query(`
+    SELECT * FROM mst_deo
+    WHERE ($1::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($1)))
+       OR ($2::text <> '' AND mobile::text = $2)
+    ORDER BY CASE WHEN $1::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($1)) THEN 0 ELSE 1 END
+    LIMIT 1
+  `, [email, phone]);
+  const deo = deoResult.rows[0];
+  if (!deo) throw createSsoError('The SSO account is not linked to a DEO record.');
+
+  let user = await findSsoLocalUserByEmail(deo.email);
+  if (!user) user = await findSsoLocalUserByPhone(deo.mobile);
+  if (user && user.role_name !== 'deo') {
+    throw createSsoError('The DEO account is linked to a conflicting portal profile.', 403, 'SSO_PROFILE_MISMATCH');
+  }
+  if (!user) {
+    user = await createSsoLocalUser({
+      name: deo.deo_name,
+      email: deo.email || `${deo.mobile}@deo.local`,
+      phone: deo.mobile,
+      roleName: 'deo',
+    });
+  }
+  if (!user?.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
+
+  return {
+    user,
+    details: { district_cd: deo.district_cd, district_name: deo.district_name, designation: deo.designation },
+    roleName: 'deo',
+    identityType: 'system_user',
+  };
+};
+
+const resolveAdminSsoUser = async (profile, fallbackIdentifier = '') => {
+  const email = profileValue(profile, 'email');
+  const phone = profileValue(profile, 'phone', 'mobile');
+  const identityKey = profileValue(profile, 'id', 'user_id', 'uid', 'username', 'user_name', 'login_id', 'code')
+    || fallbackIdentifier || phone || email;
+  if (!identityKey) throw createSsoError('The SSO account has no stable identity linked to an Admin account.');
+
+  const localEmail = email || createSsoLocalEmail('admin', identityKey);
+  let user = email ? await findSsoLocalUserByEmail(email) : null;
+  if (!user && phone) user = await findSsoLocalUserByPhone(phone);
+  if (!user && !email) user = await findSsoLocalUserByEmail(localEmail);
+  if (user && user.role_name !== 'admin') {
+    throw createSsoError('The SSO account is not linked to an Admin account.', 403, 'SSO_PROFILE_MISMATCH');
+  }
+  if (user && !user.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
+
+  if (!user) {
+    user = await createSsoLocalUser({
+      name: profileValue(profile, 'name', 'full_name') || 'Admin',
+      email: localEmail,
+      phone,
+      roleName: 'admin',
+    });
+  }
+  if (!user?.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
+  return { user, details: {}, roleName: 'admin', identityType: 'system_user' };
+};
+
+const resolveDeveloperSsoUser = async (profile, fallbackIdentifier = '') => {
+  const email = profileValue(profile, 'email');
+  const phone = profileValue(profile, 'phone', 'mobile');
+  const identityKey = profileValue(profile, 'id', 'user_id', 'uid', 'username', 'user_name', 'login_id', 'code')
+    || fallbackIdentifier || phone || email;
+  if (!identityKey) throw createSsoError('The SSO Developer account has no stable identity identifier.');
+
+  const role = await Role.findByName('super_admin');
+  if (!role) throw createSsoError('The Developer portal role is not configured.', 500, 'SSO_ROLE_NOT_CONFIGURED');
+
+  const localEmail = email || createSsoLocalEmail('developer', identityKey);
+  let user = email ? await findSsoLocalUserByEmail(email) : null;
+  if (!user && phone) user = await findSsoLocalUserByPhone(phone);
+  if (!user && !email) user = await findSsoLocalUserByEmail(localEmail);
+  if (user && !['programmer', 'admin', 'super_admin'].includes(user.role_name)) {
+    throw createSsoError('The Developer account is linked to a conflicting portal profile.', 403, 'SSO_PROFILE_MISMATCH');
+  }
+  if (user && !user.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
+
+  if (!user) {
+    user = await createSsoLocalUser({
+      name: profileValue(profile, 'name', 'full_name') || 'Developer',
+      email: localEmail,
+      phone,
+      roleName: 'super_admin',
+    });
+  } else if (user.role_name !== 'super_admin') {
+    const updated = await pool.query('UPDATE users SET role_id = $1, updated_at = NOW() WHERE id = $2 RETURNING id', [role.id, user.id]);
+    user = updated.rowCount ? await User.findById(user.id) : null;
+  }
+
+  if (!user?.is_active || user.role_name !== 'super_admin') {
+    throw createSsoError('The Developer portal account could not be activated.', 403, 'SSO_PROFILE_MISMATCH');
+  }
+  return { user, details: {}, roleName: 'super_admin', identityType: 'system_user' };
+};
+
+const resolveSsoIdentity = async (exchange) => {
+  const identityType = String(
+    exchange?.identity_type || (exchange?.teacher ? 'teacher' : exchange?.user ? 'system_user' : '')
+  ).trim().toLowerCase();
+  const profile = identityType === 'teacher' ? exchange.teacher : exchange.user;
+  if (!profile || typeof profile !== 'object') {
+    throw createSsoError('The identity provider returned an incomplete account profile.', 502, 'SSO_PROFILE_INVALID');
+  }
+
+  if (identityType === 'teacher') return resolvePrincipalSsoUser(profile, identityType);
+  if (identityType !== 'system_user') {
+    throw createSsoError('The identity provider returned an unsupported account type.', 403, 'SSO_IDENTITY_NOT_ALLOWED');
+  }
+
+  const remoteRole = normalizeSsoRole(profileValue(profile, 'role_name', 'role', 'role_code'));
+  if (['headmaster', 'principal'].includes(remoteRole)) return resolvePrincipalSsoUser(profile, identityType);
+  if (['deo', 'district_education_officer'].includes(remoteRole)) return resolveDeoSsoUser(profile);
+  if (remoteRole === 'admin') return resolveAdminSsoUser(profile);
+  if (['developer', 'super_admin', 'superadmin'].includes(remoteRole)) return resolveDeveloperSsoUser(profile);
+  throw createSsoError('This VSK account role cannot access this portal.', 403, 'SSO_ROLE_NOT_ALLOWED');
+};
+
+const resolveSsoIdentityForRole = async (exchange, requestedRole, fallbackIdentifier = '') => {
+  const identityType = String(
+    exchange?.identity_type || (exchange?.teacher ? 'teacher' : exchange?.user ? 'system_user' : '')
+  ).trim().toLowerCase();
+  const profile = identityType === 'teacher' ? exchange.teacher : exchange.user;
+  if (!profile || typeof profile !== 'object') {
+    throw createSsoError('The identity provider returned an incomplete account profile.', 502, 'SSO_PROFILE_INVALID');
+  }
+
+  const remoteRole = normalizeSsoRole(profileValue(profile, 'role_name', 'role', 'role_code'));
+  if (requestedRole === 'headmaster' && identityType === 'teacher') {
+    return resolvePrincipalSsoUser(profile, identityType);
+  }
+  if (identityType !== 'system_user') {
+    throw createSsoError('This VSK account does not match the selected login role.', 403, 'SSO_ROLE_MISMATCH');
+  }
+
+  if (requestedRole === 'headmaster' && ['headmaster', 'principal'].includes(remoteRole)) {
+    return resolvePrincipalSsoUser(profile, identityType);
+  }
+  if (requestedRole === 'deo' && ['deo', 'district_education_officer'].includes(remoteRole)) {
+    return resolveDeoSsoUser(profile);
+  }
+  if (requestedRole === 'admin' && remoteRole === 'admin') return resolveAdminSsoUser(profile, fallbackIdentifier);
+  if (requestedRole === 'admin' && ['developer', 'super_admin', 'superadmin'].includes(remoteRole)) {
+    return resolveDeveloperSsoUser(profile, fallbackIdentifier);
+  }
+
+  throw createSsoError('This VSK account does not match the selected login role.', 403, 'SSO_ROLE_MISMATCH');
+};
+
+const createSsoPortalSession = async ({ user, details, roleName }, ssoBindCode = '') => {
+  const permissions = await User.getEffectivePermissions(user.role_id, user.id);
+  const tokenPayload = {
+    id: user.id,
+    email: user.email,
+    role: roleName,
+    role_id: user.role_id,
+    auth_method: 'sso',
+  };
+  const accessToken = generateAccessToken(tokenPayload);
+  const refreshToken = generateRefreshToken(tokenPayload);
+  await RefreshToken.create(user.id, refreshToken, getRefreshTokenExpiry());
+
+  return {
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: roleName,
+      role_id: user.role_id,
+      udise_code: user.udise_code,
+      profile_photo: user.profile_photo,
+      permissions,
+      auth_method: 'sso',
+    },
+    ...(roleName === 'headmaster' ? { headmaster_details: details } : {}),
+    ...(roleName === 'deo' ? { deo_details: details } : {}),
+    tokens: { access_token: accessToken, refresh_token: refreshToken },
+    ...(ssoBindCode ? { sso_bind_code: ssoBindCode } : {}),
+  };
+};
 
 const verifyVtDevice = async (user, deviceId) => {
   if (!validateDeviceId(deviceId)) return { error: 'A valid device_id (8-255 characters) is required.' };
@@ -400,6 +713,14 @@ const login = async (req, res) => {
     }
     const roleName = roleRow.name;
 
+    if (SSO_ONLY_ROLES.has(roleName)) {
+      return res.status(403).json({
+        status: false,
+        code: 'SSO_REQUIRED',
+        message: 'Please sign in through VSK SSO.',
+      });
+    }
+
     // ── Helper: build & store tokens ─────────────────────────────────────────
     const issueTokens = async (user) => {
       const permissions = await User.getEffectivePermissions(user.role_id, user.id);
@@ -557,106 +878,111 @@ const login = async (req, res) => {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // VTP (vocational_teacher_provider)  →  email = email/mobile, password = password
-    // First checks users table, then falls back to vtp table.
-    // Auto-provisions a users row on first VTP login for JWT compatibility.
+    // VTP (vocational_teacher_provider)  →  vtp.email = username, vtp.mobile = password
+    // VTP master credentials are authoritative; provision an isolated users row for tokens.
     // ══════════════════════════════════════════════════════════════════════════
     if (roleName === 'vocational_teacher_provider') {
-      const inputIdentifier = email;   // could be email or mobile number
-
-      // ── Step 1: Try users table first (returning VTP who already has a user row) ──
-      let user = await User.findByEmail(inputIdentifier);
-
-      console.log("VTP login details", user);
-
-      if (!user && /^\d+$/.test(inputIdentifier)) {
-        user = await User.findByPhone(inputIdentifier);
-      }
-
-      if (user && String(user.role_id) === String(role_id)) {
-        // User exists in users table with matching VTP role — standard bcrypt check
-        if (!user.is_active) {
-          return res.status(403).json({ status: false, message: 'Your account has been deactivated. Contact administrator.' });
-        }
-
-        const isMatch = await bcrypt.compare(password, user.password_hash);
-        if (!isMatch) {
-          return res.status(401).json({ status: false, message: 'Invalid credentials.' });
-        }
-
-        const { accessToken, refreshToken, permissions } = await issueTokens(user);
-        return res.status(200).json({
-          status: true,
-          message: 'VTP login successful.',
-          data: {
-            user: {
-              id: user.id, name: user.name, email: user.email,
-              phone: user.phone, role: 'vtp', role_id: user.role_id,
-              profile_photo: user.profile_photo, permissions,
-            },
-            tokens: { access_token: accessToken, refresh_token: refreshToken },
-          },
-        });
-      }
-
-      // ── Step 2: Fall back to vtp table ─────────────────────────────────────
-      const vtpRecord = await Vtp.findByEmailOrMobile(inputIdentifier);
+      const inputEmail = String(email).trim();
+      const vtpRecord = await Vtp.findByEmail(inputEmail);
       if (!vtpRecord) {
-        return res.status(401).json({ status: false, message: 'Invalid credentials.' });
+        return res.status(401).json({ status: false, message: 'Invalid VTP email or mobile number.' });
       }
 
       if (vtpRecord.status !== 'active') {
         return res.status(403).json({ status: false, message: 'Your VTP account is inactive. Contact administrator.' });
       }
 
-      // ── First-login auth: vtp table has no password column, so password = mobile ──
-      // (same pattern used for Headmaster & DEO master tables)
-      if (String(password) !== String(vtpRecord.mobile)) {
-        return res.status(401).json({ status: false, message: 'Invalid credentials. For first login, use your registered mobile number as password.' });
+      if (String(password).trim() !== String(vtpRecord.mobile).trim()) {
+        return res.status(401).json({ status: false, message: 'Invalid VTP email or mobile number.' });
       }
 
-      // ── Auto-provision user row for JWT/token compatibility ───────────────
-      const vtpRole = await Role.findByName('vocational_teacher_provider');
-      const password_hash = await bcrypt.hash(password, 12);
-      let newUser;
-      try {
-        newUser = await User.create({
-          name: vtpRecord.vc_name,
-          email: vtpRecord.email,
-          phone: vtpRecord.mobile,
-          password_hash,
-          role_id: vtpRole ? vtpRole.id : null,
-          organization_name: vtpRecord.vtp_name,
-          is_active: true,
-          vtp_id: vtpRecord.vtp_id,
-        });
-      } catch (dupErr) {
-        // If user row already exists (race condition / duplicate), just fetch it
-        newUser = await User.findByEmail(vtpRecord.email);
-        if (!newUser) newUser = await User.findByPhone(vtpRecord.mobile);
+      const vtpRole = await Role.findByName(VTP_ROLE_NAME);
+      if (!vtpRole || String(vtpRole.id) !== String(role_id)) {
+        return res.status(500).json({ status: false, message: 'VTP portal role is not configured correctly.' });
       }
 
-      user = await User.findById(newUser.id);
+      // users.email and users.phone are globally unique. Use an isolated,
+      // deterministic VTP identity when an SSO account already owns either one.
+      const emailUser = await User.findByEmail(vtpRecord.email);
+      const phoneUser = await User.findByPhone(String(vtpRecord.mobile));
+      const existingUsers = [emailUser, phoneUser].filter(Boolean);
+      const vtpUser = existingUsers.find((candidate) =>
+        String(candidate.role_id) === String(vtpRole.id)
+        && String(candidate.vtp_id || '').trim() === String(vtpRecord.vtp_id || '').trim()
+      );
+
+      let user = vtpUser || null;
+      if (!user) {
+        const accountKey = crypto.createHash('sha256')
+          .update(`vtp:${vtpRecord.id}`)
+          .digest('hex')
+          .slice(0, 24);
+        const internalEmail = `vtp-login-${accountKey}@identity.local`;
+        user = await User.findByEmail(internalEmail);
+
+        if (user && (String(user.role_id) !== String(vtpRole.id)
+          || String(user.vtp_id || '').trim() !== String(vtpRecord.vtp_id || '').trim())) {
+          return res.status(409).json({ status: false, message: 'VTP account identity conflict. Contact administrator.' });
+        }
+
+        if (!user) {
+          const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 12);
+          try {
+            const createdUser = await User.create({
+              name: vtpRecord.vc_name || vtpRecord.vtp_name || 'VTP',
+              email: internalEmail,
+              phone: null,
+              password_hash: passwordHash,
+              role_id: vtpRole.id,
+              organization_name: vtpRecord.vtp_name,
+              vtp_id: vtpRecord.vtp_id,
+              is_active: true,
+            });
+            user = await User.findById(createdUser.id);
+          } catch (createError) {
+            // Concurrent first login: reuse the deterministic VTP identity only.
+            user = await User.findByEmail(internalEmail);
+            if (!user) throw createError;
+            if (String(user.role_id) !== String(vtpRole.id)
+              || String(user.vtp_id || '').trim() !== String(vtpRecord.vtp_id || '').trim()) {
+              return res.status(409).json({ status: false, message: 'VTP account identity conflict. Contact administrator.' });
+            }
+          }
+        }
+      }
+
+      if (!user?.is_active) {
+        return res.status(403).json({ status: false, message: 'Your account has been deactivated. Contact administrator.' });
+      }
+
+      // Keep VTP scope current when organization metadata changes in the master table.
+      await pool.query(`
+        UPDATE users
+        SET name = $1, organization_name = $2, vtp_id = $3, updated_at = NOW()
+        WHERE id = $4 AND role_id = $5
+      `, [vtpRecord.vc_name || vtpRecord.vtp_name || 'VTP', vtpRecord.vtp_name, vtpRecord.vtp_id, user.id, vtpRole.id]);
+      user = await User.findById(user.id);
+
       const { accessToken, refreshToken, permissions } = await issueTokens(user);
       return res.status(200).json({
         status: true,
         message: 'VTP login successful.',
         data: {
           user: {
-            id: user.id, name: user.name, email: user.email,
-            phone: user.phone, role: 'vtp', role_id: user.role_id,
+            id: user.id, name: user.name, email: vtpRecord.email,
+            phone: String(vtpRecord.mobile), role: 'vtp', role_id: user.role_id,
             profile_photo: user.profile_photo, permissions,
           },
           vtp_details: {
             vtp_name: vtpRecord.vtp_name,
             coordinator_name: vtpRecord.vc_name,
+            vtp_id: vtpRecord.vtp_id,
           },
           tokens: { access_token: accessToken, refresh_token: refreshToken },
         },
       });
     }
 
-    // ══════════════════════════════════════════════════════════════════════════
     // ADMIN / SUPER_ADMIN / OTHER  →  email = email, password = password
     // ══════════════════════════════════════════════════════════════════════════
     let user = await User.findByEmail(email);
@@ -701,6 +1027,111 @@ const login = async (req, res) => {
 };
 
 // ─── POST /api/auth/refresh-token ────────────────────────────────────────────
+// Exchange a single-use IdP authorization code and create a local portal session.
+const loginSso = async (req, res) => {
+  const code = String(req.body?.code || '').trim();
+  const clientId = String(process.env.VSK_SSO_CLIENT_ID || '').trim();
+  const apiUrl = String(process.env.VSK_SSO_API_URL || '').trim().replace(/\/+$/, '');
+
+  if (!code) return res.status(400).json({ status: false, message: 'SSO authorization code is required.' });
+  if (!clientId || !apiUrl) {
+    return res.status(503).json({ status: false, code: 'SSO_NOT_CONFIGURED', message: 'SSO is not configured for this environment.' });
+  }
+
+  try {
+    const exchangeResponse = await axios.post(`${apiUrl}/auth/sso/exchange`, {
+      client_id: clientId,
+      code,
+    }, {
+      timeout: 10000,
+      headers: { 'X-Forwarded-For': req.ip || req.socket?.remoteAddress || '' },
+    });
+
+    const exchange = exchangeResponse.data || {};
+    const resolved = await resolveSsoIdentity(exchange);
+    const sessionData = await createSsoPortalSession(resolved);
+
+    return res.status(200).json({
+      status: true,
+      message: 'SSO login successful.',
+      data: sessionData,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ status: false, code: error.code, message: error.message });
+    }
+    if (error.response) {
+      const statusCode = [400, 401, 403].includes(error.response.status) ? error.response.status : 502;
+      const idpMessage = error.response.data?.error || error.response.data?.message;
+      return res.status(statusCode).json({
+        status: false,
+        code: error.response.data?.error_code || 'SSO_EXCHANGE_FAILED',
+        message: statusCode === 502 ? 'The identity provider could not complete sign-in.' : (idpMessage || 'SSO sign-in was not accepted.'),
+      });
+    }
+    console.error('SSO login error:', error.message);
+    return res.status(502).json({ status: false, code: 'SSO_EXCHANGE_FAILED', message: 'The identity provider could not complete sign-in.' });
+  }
+};
+
+// Verify portal credentials against the VSK IdP and issue this portal's session.
+const loginSsoCredentials = async (req, res) => {
+  const roleId = req.body?.role_id;
+  const identifier = String(req.body?.identifier || '').trim();
+  const password = String(req.body?.password || '');
+  const clientId = String(process.env.VSK_SSO_CLIENT_ID || '').trim();
+  const apiUrl = String(process.env.VSK_SSO_API_URL || '').trim().replace(/\/+$/, '');
+
+  if (!roleId || !identifier || !password) {
+    return res.status(400).json({ status: false, message: 'Role, username/teacher code, and password are required.' });
+  }
+  if (!clientId || !apiUrl) {
+    return res.status(503).json({ status: false, code: 'SSO_NOT_CONFIGURED', message: 'SSO is not configured for this environment.' });
+  }
+
+  try {
+    const role = await Role.findById(roleId);
+    if (!role || !role.is_active || !SSO_ONLY_ROLES.has(role.name)) {
+      return res.status(403).json({ status: false, code: 'SSO_ROLE_NOT_ALLOWED', message: 'This role cannot sign in through VSK SSO.' });
+    }
+
+    const idpPayload = {
+      password,
+      client_id: clientId,
+      [role.name === 'headmaster' ? 'teacher_code' : 'username']: identifier,
+    };
+    const loginResponse = await axios.post(`${apiUrl}/auth/login`, idpPayload, {
+      timeout: 10000,
+      headers: { 'X-Forwarded-For': req.ip || req.socket?.remoteAddress || '' },
+    });
+
+    const idpResult = loginResponse.data || {};
+    const resolved = await resolveSsoIdentityForRole(idpResult, role.name, identifier);
+    const sessionData = await createSsoPortalSession(resolved, idpResult.sso_bind_code);
+
+    return res.status(200).json({
+      status: true,
+      message: 'VSK SSO login successful.',
+      data: sessionData,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ status: false, code: error.code, message: error.message });
+    }
+    if (error.response) {
+      const statusCode = [400, 401, 403, 429].includes(error.response.status) ? error.response.status : 502;
+      const idpMessage = error.response.data?.error || error.response.data?.message;
+      return res.status(statusCode).json({
+        status: false,
+        code: error.response.data?.error_code || 'SSO_LOGIN_FAILED',
+        message: statusCode === 502 ? 'The identity provider could not complete sign-in.' : (idpMessage || 'VSK SSO credentials were not accepted.'),
+      });
+    }
+    console.error('VSK SSO credential login failed:', error.code || error.message);
+    return res.status(502).json({ status: false, code: 'SSO_LOGIN_UNAVAILABLE', message: 'The identity provider is unavailable. Please try again later.' });
+  }
+};
+
 const refreshToken = async (req, res) => {
   const { refresh_token } = req.body;
 
@@ -710,6 +1141,11 @@ const refreshToken = async (req, res) => {
 
   try {
     const decoded = verifyRefreshToken(refresh_token);
+
+    if (SSO_ONLY_ROLES.has(decoded.role) && decoded.auth_method !== 'sso') {
+      await RefreshToken.delete(refresh_token);
+      return res.status(401).json({ status: 'error', code: 'SSO_REQUIRED', message: 'Please sign in through VSK SSO.' });
+    }
 
     // Check token is valid + non-expired via model
     const storedToken = await RefreshToken.findValid(refresh_token, decoded.id);
@@ -728,6 +1164,7 @@ const refreshToken = async (req, res) => {
       email: decoded.email,
       role: decoded.role,
       role_id: decoded.role_id,
+      ...(decoded.auth_method ? { auth_method: decoded.auth_method } : {}),
     };
 
     const newAccessToken = generateAccessToken(tokenPayload);
@@ -1075,4 +1512,4 @@ const getRoles = async (req, res) => {
   }
 };
 
-module.exports = { register, validateRegistrationLocation, login, loginVT, refreshToken, logout, getMe, getRoles };
+module.exports = { register, validateRegistrationLocation, login, loginSso, loginSsoCredentials, loginVT, refreshToken, logout, getMe, getRoles };
