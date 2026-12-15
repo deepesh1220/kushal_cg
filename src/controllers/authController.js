@@ -24,11 +24,11 @@ const { validateDeviceId, hashDeviceId } = require('../utils/deviceUtils');
 const { SCHOOL_RADIUS_METERS, parseCoordinates, getDistanceInMeters, isTrue } = require('../utils/locationUtils');
 const { extractDescriptorFromFile, encryptDescriptor } = require('../utils/faceUtils');
 
+const { vskRoleRule } = require('../config/vskRoles');
+
 const VT_ROLE_NAME = 'vocational_teacher';
 const VTP_ROLE_NAME = 'vocational_teacher_provider';
 const SSO_ONLY_ROLES = new Set(['headmaster', 'deo', 'admin', 'super_admin']);
-
-const normalizeSsoRole = (value) => String(value || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
 
 const createSsoError = (message, statusCode = 403, code = 'SSO_ACCESS_DENIED') =>
   Object.assign(new Error(message), { statusCode, code });
@@ -149,39 +149,58 @@ const resolvePrincipalSsoUser = async (profile, identityType) => {
   };
 };
 
-const resolveDeoSsoUser = async (profile) => {
-  const email = profileValue(profile, 'email');
-  const phone = profileValue(profile, 'phone', 'mobile');
-  if (!email && !phone) throw createSsoError('The SSO account is not linked to a DEO record.');
+// District and block officials (districtAdmin, districtProgrammer, DEO, blockAdmin, BEO): the IdP gives
+// no email or phone for them, only their area (scope_type / scope_value), so that is what links the
+// account. The local user is made on the first sign-in and its area is refreshed at every one.
+const resolveDeoSsoUser = async (profile, tier, vskRole, fallbackIdentifier = '') => {
+  const scopeType = profileValue(profile, 'scope_type');
+  const scopeValue = profileValue(profile, 'scope_value');
+  const wanted = tier === 'block' ? { type: 'block', pattern: /^\d{6}$/ } : { type: 'district', pattern: /^\d{4}$/ };
+  if (scopeType !== wanted.type || !wanted.pattern.test(scopeValue)) {
+    throw createSsoError(`Your VSK account has no ${wanted.type} assigned. Please contact the state team.`, 403, 'SSO_NO_SCOPE');
+  }
 
-  const deoResult = await pool.query(`
-    SELECT * FROM mst_deo
-    WHERE ($1::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($1)))
-       OR ($2::text <> '' AND mobile::text = $2)
-    ORDER BY CASE WHEN $1::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($1)) THEN 0 ELSE 1 END
-    LIMIT 1
-  `, [email, phone]);
-  const deo = deoResult.rows[0];
-  if (!deo) throw createSsoError('The SSO account is not linked to a DEO record.');
+  // District and block names come from the school master; a block's district is read from it too.
+  const areaResult = tier === 'block'
+    ? await pool.query(`SELECT district_cd, district_name, block_cd, block_name FROM mst_schools WHERE block_cd = $1 LIMIT 1`, [scopeValue])
+    : await pool.query(`SELECT district_cd, district_name, NULL::int AS block_cd, NULL::text AS block_name FROM mst_schools WHERE district_cd = $1 LIMIT 1`, [scopeValue]);
+  const area = areaResult.rows[0] || {};
+  const districtCd = tier === 'block' ? Number(area.district_cd || scopeValue.slice(0, 4)) : Number(scopeValue);
+  const blockCd = tier === 'block' ? Number(scopeValue) : null;
 
-  let user = await findSsoLocalUserByEmail(deo.email);
-  if (!user) user = await findSsoLocalUserByPhone(deo.mobile);
+  const identityKey = profileValue(profile, 'id', 'user_id', 'uid', 'username', 'user_name', 'login_id', 'code') || fallbackIdentifier;
+  if (!identityKey) throw createSsoError('The SSO account has no stable identity linked to a DEO account.');
+
+  const localEmail = profileValue(profile, 'email') || createSsoLocalEmail('deo', identityKey);
+  let user = await findSsoLocalUserByEmail(localEmail);
   if (user && user.role_name !== 'deo') {
     throw createSsoError('The DEO account is linked to a conflicting portal profile.', 403, 'SSO_PROFILE_MISMATCH');
   }
+  if (user && !user.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
   if (!user) {
     user = await createSsoLocalUser({
-      name: deo.deo_name,
-      email: deo.email || `${deo.mobile}@deo.local`,
-      phone: deo.mobile,
+      name: profileValue(profile, 'full_name', 'name') || vskRole,
+      email: localEmail,
+      phone: null,
       roleName: 'deo',
     });
   }
+  await pool.query(
+    'UPDATE users SET scope_district_cd = $1, scope_block_cd = $2, updated_at = NOW() WHERE id = $3',
+    [districtCd, blockCd, user.id]
+  );
+  user = await User.findById(user.id);
   if (!user?.is_active) throw createSsoError('Your portal account is inactive.', 403, 'ACCOUNT_INACTIVE');
 
   return {
     user,
-    details: { district_cd: deo.district_cd, district_name: deo.district_name, designation: deo.designation },
+    details: {
+      district_cd: districtCd,
+      district_name: area.district_name || null,
+      block_cd: blockCd,
+      block_name: area.block_name || null,
+      designation: vskRole,
+    },
     roleName: 'deo',
     identityType: 'system_user',
   };
@@ -252,7 +271,9 @@ const resolveDeveloperSsoUser = async (profile, fallbackIdentifier = '') => {
   return { user, details: {}, roleName: 'super_admin', identityType: 'system_user' };
 };
 
-const resolveSsoIdentity = async (exchange) => {
+// IdP answer (/auth/login or /auth/sso/exchange) -> the portal account to sign in. The account's own VSK role
+// decides the portal role (config/vskRoles.js); nothing the user picked on the form widens it.
+const resolveSsoIdentity = async (exchange, fallbackIdentifier = '') => {
   const identityType = String(
     exchange?.identity_type || (exchange?.teacher ? 'teacher' : exchange?.user ? 'system_user' : '')
   ).trim().toLowerCase();
@@ -260,49 +281,22 @@ const resolveSsoIdentity = async (exchange) => {
   if (!profile || typeof profile !== 'object') {
     throw createSsoError('The identity provider returned an incomplete account profile.', 502, 'SSO_PROFILE_INVALID');
   }
-
-  if (identityType === 'teacher') return resolvePrincipalSsoUser(profile, identityType);
-  if (identityType !== 'system_user') {
+  if (!['teacher', 'system_user'].includes(identityType)) {
     throw createSsoError('The identity provider returned an unsupported account type.', 403, 'SSO_IDENTITY_NOT_ALLOWED');
   }
 
-  const remoteRole = normalizeSsoRole(profileValue(profile, 'role_name', 'role', 'role_code'));
-  if (['headmaster', 'principal'].includes(remoteRole)) return resolvePrincipalSsoUser(profile, identityType);
-  if (['deo', 'district_education_officer'].includes(remoteRole)) return resolveDeoSsoUser(profile);
-  if (remoteRole === 'admin') return resolveAdminSsoUser(profile);
-  if (['developer', 'super_admin', 'superadmin'].includes(remoteRole)) return resolveDeveloperSsoUser(profile);
-  throw createSsoError('This VSK account role cannot access this portal.', 403, 'SSO_ROLE_NOT_ALLOWED');
-};
-
-const resolveSsoIdentityForRole = async (exchange, requestedRole, fallbackIdentifier = '') => {
-  const identityType = String(
-    exchange?.identity_type || (exchange?.teacher ? 'teacher' : exchange?.user ? 'system_user' : '')
-  ).trim().toLowerCase();
-  const profile = identityType === 'teacher' ? exchange.teacher : exchange.user;
-  if (!profile || typeof profile !== 'object') {
-    throw createSsoError('The identity provider returned an incomplete account profile.', 502, 'SSO_PROFILE_INVALID');
+  const vskRole = profileValue(profile, 'role_name', 'role', 'role_code');
+  const rule = vskRoleRule(vskRole);
+  if (!rule || (identityType === 'teacher') !== (rule.local === 'headmaster')) {
+    throw createSsoError(
+      `The VSK role ${vskRole || 'of this account'} cannot sign in to this portal.`, 403, 'SSO_ROLE_NOT_ALLOWED'
+    );
   }
 
-  const remoteRole = normalizeSsoRole(profileValue(profile, 'role_name', 'role', 'role_code'));
-  if (requestedRole === 'headmaster' && identityType === 'teacher') {
-    return resolvePrincipalSsoUser(profile, identityType);
-  }
-  if (identityType !== 'system_user') {
-    throw createSsoError('This VSK account does not match the selected login role.', 403, 'SSO_ROLE_MISMATCH');
-  }
-
-  if (requestedRole === 'headmaster' && ['headmaster', 'principal'].includes(remoteRole)) {
-    return resolvePrincipalSsoUser(profile, identityType);
-  }
-  if (requestedRole === 'deo' && ['deo', 'district_education_officer'].includes(remoteRole)) {
-    return resolveDeoSsoUser(profile);
-  }
-  if (requestedRole === 'admin' && remoteRole === 'admin') return resolveAdminSsoUser(profile, fallbackIdentifier);
-  if (requestedRole === 'admin' && ['developer', 'super_admin', 'superadmin'].includes(remoteRole)) {
-    return resolveDeveloperSsoUser(profile, fallbackIdentifier);
-  }
-
-  throw createSsoError('This VSK account does not match the selected login role.', 403, 'SSO_ROLE_MISMATCH');
+  if (rule.local === 'headmaster') return resolvePrincipalSsoUser(profile, identityType);
+  if (rule.local === 'deo') return resolveDeoSsoUser(profile, rule.tier, vskRole, fallbackIdentifier);
+  if (rule.local === 'admin') return resolveAdminSsoUser(profile, fallbackIdentifier);
+  return resolveDeveloperSsoUser(profile, fallbackIdentifier);
 };
 
 const createSsoPortalSession = async ({ user, details, roleName }, ssoBindCode = '') => {
@@ -1075,38 +1069,30 @@ const loginSso = async (req, res) => {
 };
 
 // Verify portal credentials against the VSK IdP and issue this portal's session.
+// The IdP finds the account by itself (system user name or teacher code), and the account's own
+// VSK role decides the portal role, so the role chosen on the form (role_id) is optional.
 const loginSsoCredentials = async (req, res) => {
-  const roleId = req.body?.role_id;
   const identifier = String(req.body?.identifier || '').trim();
   const password = String(req.body?.password || '');
   const clientId = String(process.env.VSK_SSO_CLIENT_ID || '').trim();
   const apiUrl = String(process.env.VSK_SSO_API_URL || '').trim().replace(/\/+$/, '');
 
-  if (!roleId || !identifier || !password) {
-    return res.status(400).json({ status: false, message: 'Role, username/teacher code, and password are required.' });
+  if (!identifier || !password) {
+    return res.status(400).json({ status: false, message: 'Username/teacher code and password are required.' });
   }
   if (!clientId || !apiUrl) {
     return res.status(503).json({ status: false, code: 'SSO_NOT_CONFIGURED', message: 'SSO is not configured for this environment.' });
   }
 
   try {
-    const role = await Role.findById(roleId);
-    if (!role || !role.is_active || !SSO_ONLY_ROLES.has(role.name)) {
-      return res.status(403).json({ status: false, code: 'SSO_ROLE_NOT_ALLOWED', message: 'This role cannot sign in through VSK SSO.' });
-    }
-
-    const idpPayload = {
-      password,
-      client_id: clientId,
-      [role.name === 'headmaster' ? 'teacher_code' : 'username']: identifier,
-    };
+    const idpPayload = { password, client_id: clientId, username: identifier };
     const loginResponse = await axios.post(`${apiUrl}/auth/login`, idpPayload, {
       timeout: 10000,
       headers: { 'X-Forwarded-For': req.ip || req.socket?.remoteAddress || '' },
     });
 
     const idpResult = loginResponse.data || {};
-    const resolved = await resolveSsoIdentityForRole(idpResult, role.name, identifier);
+    const resolved = await resolveSsoIdentity(idpResult, identifier);
     const sessionData = await createSsoPortalSession(resolved, idpResult.sso_bind_code);
 
     return res.status(200).json({

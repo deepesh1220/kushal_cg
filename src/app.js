@@ -11,6 +11,7 @@ const { initLeaveCreditCronJob } = require('./jobs/leaveCreditJob');
 const { initYearEndCarryForwardCronJob } = require('./jobs/yearEndCarryForwardJob');
 const { initAutoApprovalCronJob } = require('./jobs/autoApprovalJob');
 const { initAutoCheckoutCronJob } = require('./jobs/autoCheckoutJob');
+const { initSchoolSyncCronJob } = require('./jobs/schoolSyncJob');
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 const apiRoutes = require('./routes/routes.js');
@@ -76,6 +77,7 @@ const startServer = async () => {
       initYearEndCarryForwardCronJob();
       initAutoApprovalCronJob();
       initAutoCheckoutCronJob();
+      initSchoolSyncCronJob();
     });
   } catch (error) {
     console.error('❌ Failed to start server:', error.message);

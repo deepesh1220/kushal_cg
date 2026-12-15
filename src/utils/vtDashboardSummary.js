@@ -5,7 +5,7 @@ const percentage = (count, total) => (
   total > 0 ? Number(((Number(count) / Number(total)) * 100).toFixed(1)) : 0
 );
 
-const getVtDashboardSummary = async ({ role, vtpId, udiseCode, districtCd }) => {
+const getVtDashboardSummary = async ({ role, vtpId, udiseCode, districtCd, blockCd }) => {
   const params = [];
   let scopeCondition = 'TRUE';
 
@@ -17,7 +17,8 @@ const getVtDashboardSummary = async ({ role, vtpId, udiseCode, districtCd }) => 
     scopeCondition = `CAST(v.udise_code AS TEXT) = TRIM($1::text)`;
   } else if (role === 'deo') {
     params.push(Number(districtCd));
-    scopeCondition = `s.vtp = 1 AND s.district_cd = $1`;
+    // blockCd is set for a block official (a Number from the database, safe in the SQL text).
+    scopeCondition = `s.vtp = 1 AND s.district_cd = $1${blockCd ? ` AND s.block_cd = ${Number(blockCd)}` : ''}`;
   }
 
   params.push(getISTDate());

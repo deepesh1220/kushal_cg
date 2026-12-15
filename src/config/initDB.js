@@ -171,6 +171,9 @@ const initDB = async () => {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS device_id_hash VARCHAR(64);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS device_bound_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS device_updated_at TIMESTAMPTZ;
+      -- Area of a district / block official signed in through VSK SSO (set at every sign-in).
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS scope_district_cd INTEGER;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS scope_block_cd INTEGER;
     `);
 
     await client.query(`
@@ -975,6 +978,26 @@ const initDB = async () => {
 
     await client.query(`CREATE INDEX IF NOT EXISTS idx_gen_holidays_udise ON school_generated_holidays(udise_code);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_gen_holidays_date  ON school_generated_holidays(generated_holiday_date);`);
+
+    // ─────────────────────────────────────────────────────────
+    // TABLE: school_sync_runs
+    // Log of the school list / school location refresh from the VSK attendance system
+    // ─────────────────────────────────────────────────────────
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS school_sync_runs (
+        id            SERIAL PRIMARY KEY,
+        trigger       VARCHAR(20)  NOT NULL DEFAULT 'manual',
+        started_by    INTEGER      REFERENCES users(id) ON DELETE SET NULL,
+        status        VARCHAR(10)  NOT NULL DEFAULT 'running',
+        started_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+        finished_at   TIMESTAMPTZ,
+        fetched       INTEGER,
+        updated       INTEGER,
+        inserted      INTEGER,
+        with_location INTEGER,
+        error         TEXT
+      );
+    `);
 
     await client.query('COMMIT');
     console.log('✅ All tables created/verified successfully');

@@ -1,6 +1,7 @@
 const { pool } = require('../config/db');
 const User = require('../models/User');
 const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
+const { resolveDeoScope, blockSql } = require('../utils/deoScope');
 
 const getPaginationParams = (query, defaultLimit = 10, maxLimit = 100) => {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
@@ -12,19 +13,7 @@ const getPaginationParams = (query, defaultLimit = 10, maxLimit = 100) => {
 const resolveDeoProfile = async (userId) => {
   const user = await User.findById(userId);
   if (!user) return { user: null, deo: null };
-
-  let deo = null;
-  if (user.email) {
-    const byEmail = await pool.query('SELECT * FROM mst_deo WHERE email = $1 LIMIT 1', [user.email]);
-    deo = byEmail.rows[0] || null;
-  }
-
-  if (!deo && user.phone) {
-    const byPhone = await pool.query('SELECT * FROM mst_deo WHERE mobile = $1 LIMIT 1', [user.phone]);
-    deo = byPhone.rows[0] || null;
-  }
-
-  return { user, deo };
+  return { user, deo: await resolveDeoScope(user) };
 };
 
 // GET /api/deo/schools-vts
@@ -46,7 +35,7 @@ const getSchoolsAndVts = async (req, res) => {
     const districtCd = deo.district_cd;
 
     const schoolParams = [districtCd];
-    let schoolWhere = 'WHERE vtp = 1 AND district_cd = $1';
+    let schoolWhere = `WHERE vtp = 1 AND district_cd = $1${blockSql(deo, '')}`;
 
     if (udise_code) {
       schoolParams.push(udise_code);
@@ -156,10 +145,10 @@ const getDeoDashboardCounts = async (req, res) => {
     }
 
     const districtCd = deo.district_cd;
-    const vtSummary = await getVtDashboardSummary({ role: 'deo', districtCd });
+    const vtSummary = await getVtDashboardSummary({ role: 'deo', districtCd, blockCd: deo.block_cd });
 
     const schoolsResult = await pool.query(
-      'SELECT COUNT(*) AS count FROM mst_schools WHERE vtp = 1 AND district_cd = $1',
+      `SELECT COUNT(*) AS count FROM mst_schools WHERE vtp = 1 AND district_cd = $1${blockSql(deo, '')}`,
       [districtCd]
     );
     const totalSchools = parseInt(schoolsResult.rows[0].count, 10);
@@ -170,7 +159,7 @@ const getDeoDashboardCounts = async (req, res) => {
         COUNT(DISTINCT LOWER(TRIM(v.trade))) FILTER (WHERE NULLIF(TRIM(v.trade), '') IS NOT NULL)::int AS total_trades
       FROM vt_staff_details v
       JOIN mst_schools s ON v.udise_code = s.udise_sch_code
-      WHERE s.vtp = 1 AND s.district_cd = $1
+      WHERE s.vtp = 1 AND s.district_cd = $1${blockSql(deo)}
     `, [districtCd]);
     const totalVts = Number(vtsResult.rows[0].total_vts || 0);
 
@@ -179,7 +168,7 @@ const getDeoDashboardCounts = async (req, res) => {
       FROM monthly_school_reports r
       JOIN mst_schools s ON r.udise_code = s.udise_sch_code
       WHERE s.vtp = 1
-        AND s.district_cd = $1
+        AND s.district_cd = $1${blockSql(deo)}
         AND r.report_month = $2
         AND r.report_year = $3
       GROUP BY r.deo_approval_status
@@ -272,7 +261,7 @@ const getSchoolReports = async (req, res) => {
         ELSE 'pending'
       END
     `;
-    let whereClause = 's.vtp = 1 AND s.district_cd = $1';
+    let whereClause = `s.vtp = 1 AND s.district_cd = $1${blockSql(deo)}`;
 
     if (udise_code) {
       params.push(udise_code);
@@ -515,7 +504,7 @@ const getDistrictVtpList = async (req, res) => {
             OR (p.vtp_id IS NULL AND p.vtp_name = m.vtp_name)
           )
         WHERE s.vtp = 1
-          AND s.district_cd = $1
+          AND s.district_cd = $1${blockSql(deo)}
           ${cteFilterClause}
         GROUP BY m.vtp_id, m.vtp_name
       )
@@ -640,7 +629,7 @@ const getDistrictVtTeachers = async (req, res) => {
           OR (v.vtp_id IS NULL AND m.vtp_name = v.vtp_name)
         )
       WHERE s.vtp = 1
-        AND s.district_cd = $1
+        AND s.district_cd = $1${blockSql(deo)}
         ${whereFilter}
     `, params);
 
@@ -675,7 +664,7 @@ const getDistrictVtTeachers = async (req, res) => {
           OR (v.vtp_id IS NULL AND m.vtp_name = v.vtp_name)
         )
       WHERE s.vtp = 1
-        AND s.district_cd = $1
+        AND s.district_cd = $1${blockSql(deo)}
         ${whereFilter}
       ORDER BY v.vt_name ASC
       LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}
@@ -739,7 +728,7 @@ const getDeoAttendance = async (req, res) => {
     const Attendance = require('../models/Attendance');
 
     const { records, totalCount } = await Attendance.findByDistrict(districtCd, {
-      block_cd,
+      block_cd: deo.block_cd || block_cd,
       cluster_cd,
       udise_code,
       user_id,
@@ -782,7 +771,7 @@ const getDistrictVtpNames = async (req, res) => {
       SELECT DISTINCT TRIM(v.vtp_name) AS vtp_name
       FROM vt_staff_details v
       JOIN mst_schools s ON s.udise_sch_code = v.udise_code
-      WHERE s.district_cd = $1
+      WHERE s.district_cd = $1${blockSql(deo)}
         AND s.vtp = 1
         AND v.vtp_name IS NOT NULL
         AND TRIM(v.vtp_name) <> ''
@@ -811,7 +800,7 @@ const getDistrictTrades = async (req, res) => {
       SELECT DISTINCT TRIM(v.trade) AS trade
       FROM vt_staff_details v
       JOIN mst_schools s ON s.udise_sch_code = v.udise_code
-      WHERE s.district_cd = $1
+      WHERE s.district_cd = $1${blockSql(deo)}
         AND s.vtp = 1
         AND v.trade IS NOT NULL
         AND TRIM(v.trade) <> ''

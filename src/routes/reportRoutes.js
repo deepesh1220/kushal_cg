@@ -19,6 +19,14 @@ const {
 // All report routes require 
 router.use(authenticate);
 
+// A block official (DEO role narrowed to one block through VSK SSO) can see the block's reports but not
+// approve at the district (DEO) layer.
+const noBlockApprovals = (req, res, next) => (
+  req.user?.scope_block_cd
+    ? res.status(403).json({ status: false, message: 'Block officials can view reports but cannot approve them.' })
+    : next()
+);
+
 // ── Existing: Monthly Summary ─────────────────────────────────────────────────
 router.get('/monthly-summary', getMonthlySummary);
 
@@ -26,9 +34,9 @@ router.get('/monthly-summary', getMonthlySummary);
 router.get('/attendance/download', authorize('leave:view_own'), downloadMonthlyAttendance);
 
 // ── Existing: Approve Monthly Report (enhanced with sequential enforcement) ───
-router.post('/approve', approveMonthlyReport);
-router.post('/approve-teacher', approveTeacherMonthlyReport);
-router.post('/approve-bulk', approveMonthlyReportBulk);
+router.post('/approve', noBlockApprovals, approveMonthlyReport);
+router.post('/approve-teacher', noBlockApprovals, approveTeacherMonthlyReport);
+router.post('/approve-bulk', noBlockApprovals, approveMonthlyReportBulk);
 
 // ── New: Generate Monthly VT Report (creates attendance snapshot) ─────────────
 router.post('/generate-monthly-vt-report', generateMonthlyVtReport);
