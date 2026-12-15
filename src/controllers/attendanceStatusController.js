@@ -104,8 +104,9 @@ const createAttendanceStatusHandlers = (role) => ({
     try {
       const scope = await resolveScope(req, role);
       const requestedGroupBy = String(req.query.group_by || '').trim().toLowerCase();
-      if (requestedGroupBy && !(role === 'vtp' && requestedGroupBy === 'school')) {
-        return res.status(400).json({ status: false, message: 'group_by must be school for VTP attendance.' });
+      const expectedGroupBy = role === 'deo' ? 'block' : 'school';
+      if (requestedGroupBy && requestedGroupBy !== expectedGroupBy) {
+        return res.status(400).json({ status: false, message: `group_by must be ${expectedGroupBy} for ${role} attendance.` });
       }
       const { cte, params, districtCd, blockCd, attendanceDate } = buildCte(scope, req.query);
       const group = groupColumns(scope, districtCd, blockCd, requestedGroupBy);
