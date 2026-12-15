@@ -29,6 +29,13 @@ const VTP_ROLE_NAME = 'vocational_teacher_provider';
 const SSO_ONLY_ROLES = new Set(['headmaster', 'deo', 'admin', 'super_admin']);
 
 const normalizeSsoRole = (value) => String(value || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+const getSsoIdentityType = (exchange) => {
+  const declaredType = normalizeSsoRole(exchange?.identity_type);
+  if (exchange?.teacher && !exchange?.user) return 'teacher';
+  if (exchange?.user && !exchange?.teacher) return 'system_user';
+  if (['system_user', 'systemuser', 'user'].includes(declaredType)) return 'system_user';
+  return declaredType;
+};
 
 const createSsoError = (message, statusCode = 403, code = 'SSO_ACCESS_DENIED') =>
   Object.assign(new Error(message), { statusCode, code });
@@ -149,19 +156,38 @@ const resolvePrincipalSsoUser = async (profile, identityType) => {
   };
 };
 
-const resolveDeoSsoUser = async (profile) => {
-  const email = profileValue(profile, 'email');
-  const phone = profileValue(profile, 'phone', 'mobile');
+const resolveDeoSsoUser = async (profile, fallbackIdentifier = '') => {
+  let email = profileValue(profile, 'email', 'email_id', 'user_email');
+  let phone = profileValue(profile, 'phone', 'mobile', 'mobile_number', 'contact_number');
+  const loginIdentifier = profileValue(profile, 'username', 'user_name', 'login_id') || String(fallbackIdentifier || '').trim();
+
+  // Some IdP system-user profiles omit email/mobile and only return username.
+  // Use the submitted identifier only to resolve it against the DEO master list.
+  if (!email && !phone) {
+    if (loginIdentifier.includes('@')) email = loginIdentifier;
+    else if (/^\+?\d+$/.test(loginIdentifier)) phone = loginIdentifier.replace(/^\+/, '');
+  }
   if (!email && !phone) throw createSsoError('The SSO account is not linked to a DEO record.');
 
-  const deoResult = await pool.query(`
+  const findDeoRecord = async (lookupEmail, lookupPhone) => pool.query(`
     SELECT * FROM mst_deo
     WHERE ($1::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($1)))
        OR ($2::text <> '' AND mobile::text = $2)
     ORDER BY CASE WHEN $1::text <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($1)) THEN 0 ELSE 1 END
     LIMIT 1
-  `, [email, phone]);
-  const deo = deoResult.rows[0];
+  `, [lookupEmail, lookupPhone]);
+  let deoResult = await findDeoRecord(email, phone);
+  let deo = deoResult.rows[0];
+
+  const submittedIdentifier = String(fallbackIdentifier || '').trim();
+  if (!deo && submittedIdentifier && submittedIdentifier !== loginIdentifier) {
+    const fallbackEmail = submittedIdentifier.includes('@') ? submittedIdentifier : '';
+    const fallbackPhone = /^\+?\d+$/.test(submittedIdentifier) ? submittedIdentifier.replace(/^\+/, '') : '';
+    if (fallbackEmail || fallbackPhone) {
+      deoResult = await findDeoRecord(fallbackEmail, fallbackPhone);
+      deo = deoResult.rows[0];
+    }
+  }
   if (!deo) throw createSsoError('The SSO account is not linked to a DEO record.');
 
   let user = await findSsoLocalUserByEmail(deo.email);
@@ -253,9 +279,7 @@ const resolveDeveloperSsoUser = async (profile, fallbackIdentifier = '') => {
 };
 
 const resolveSsoIdentity = async (exchange) => {
-  const identityType = String(
-    exchange?.identity_type || (exchange?.teacher ? 'teacher' : exchange?.user ? 'system_user' : '')
-  ).trim().toLowerCase();
+  const identityType = getSsoIdentityType(exchange);
   const profile = identityType === 'teacher' ? exchange.teacher : exchange.user;
   if (!profile || typeof profile !== 'object') {
     throw createSsoError('The identity provider returned an incomplete account profile.', 502, 'SSO_PROFILE_INVALID');
@@ -275,15 +299,12 @@ const resolveSsoIdentity = async (exchange) => {
 };
 
 const resolveSsoIdentityForRole = async (exchange, requestedRole, fallbackIdentifier = '') => {
-  const identityType = String(
-    exchange?.identity_type || (exchange?.teacher ? 'teacher' : exchange?.user ? 'system_user' : '')
-  ).trim().toLowerCase();
+  const identityType = getSsoIdentityType(exchange);
   const profile = identityType === 'teacher' ? exchange.teacher : exchange.user;
   if (!profile || typeof profile !== 'object') {
     throw createSsoError('The identity provider returned an incomplete account profile.', 502, 'SSO_PROFILE_INVALID');
   }
 
-  const remoteRole = normalizeSsoRole(profileValue(profile, 'role_name', 'role', 'role_code'));
   if (requestedRole === 'headmaster' && identityType === 'teacher') {
     return resolvePrincipalSsoUser(profile, identityType);
   }
@@ -291,11 +312,15 @@ const resolveSsoIdentityForRole = async (exchange, requestedRole, fallbackIdenti
     throw createSsoError('This VSK account does not match the selected login role.', 403, 'SSO_ROLE_MISMATCH');
   }
 
+  // DEO access is allow-listed by mst_deo identity mapping. IdP role labels
+  // vary by source system, so don't reject a valid DEO account by label alone.
+  if (requestedRole === 'deo') {
+    return resolveDeoSsoUser(profile, fallbackIdentifier);
+  }
+
+  const remoteRole = normalizeSsoRole(profileValue(profile, 'role_name', 'role', 'role_code'));
   if (requestedRole === 'headmaster' && ['headmaster', 'principal'].includes(remoteRole)) {
     return resolvePrincipalSsoUser(profile, identityType);
-  }
-  if (requestedRole === 'deo' && ['deo', 'district_education_officer'].includes(remoteRole)) {
-    return resolveDeoSsoUser(profile);
   }
   if (requestedRole === 'admin' && remoteRole === 'admin') return resolveAdminSsoUser(profile, fallbackIdentifier);
   if (requestedRole === 'admin' && ['developer', 'super_admin', 'superadmin'].includes(remoteRole)) {
