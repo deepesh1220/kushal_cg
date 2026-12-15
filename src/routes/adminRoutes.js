@@ -3,6 +3,7 @@ const router  = express.Router();
 const adminController = require('../controllers/adminController');
 const { authenticate, authorize, authorizeRole } = require('../middleware/authMiddleware');
 const vtLocationUpdateController = require('../controllers/vtLocationUpdateController');
+const schoolSyncController = require('../controllers/schoolSyncController');
 
 // All routes require a valid token
 router.use(authenticate);
@@ -17,6 +18,9 @@ router.get('/trades', authorize('users:view'), adminController.getTrades);
 router.get('/get-count', authorize('users:view'), adminController.getCount);
 router.get('/attendance-tracking', authorize('users:view'), adminController.getAttendanceTracking);
 router.get('/schools', authorize('users:view'), adminController.getSchools);
+// School list and locations come from the VSK attendance system (services/schoolSync.js)
+router.post('/schools/sync', authorizeRole('admin', 'super_admin'), schoolSyncController.syncSchools);
+router.get('/schools/sync/runs', authorizeRole('admin', 'super_admin'), schoolSyncController.getSyncRuns);
 router.get('/schools/:udiseCode/location', authorize('users:view'), adminController.getSchoolLocationByUdise);
 router.patch('/schools/:udiseCode/location', authorize('users:update'), adminController.updateSchoolLocationByUdise);
 router.get('/vtp', authorize('users:view'), adminController.getVtpList);

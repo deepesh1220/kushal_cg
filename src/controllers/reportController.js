@@ -3,20 +3,10 @@ const { sendExcel, sendPDF, sendNSQFPdf } = require('../utils/export.utile');
 const { pool } = require('../config/db');
 const dayjs = require('dayjs');
 const ExcelJS = require('exceljs');
+const { resolveDeoScope, blockSql } = require('../utils/deoScope');
 
 // ─── Internal: fetch DEO profile by logged-in user ────────────────────────────
-const _getDeoProfile = async (user) => {
-  let deo = null;
-  if (user.email) {
-    const r = await pool.query('SELECT * FROM mst_deo WHERE email = $1 LIMIT 1', [user.email]);
-    deo = r.rows[0];
-  }
-  if (!deo && user.phone) {
-    const r = await pool.query('SELECT * FROM mst_deo WHERE mobile = $1 LIMIT 1', [user.phone]);
-    deo = r.rows[0];
-  }
-  return deo;
-};
+const _getDeoProfile = (user) => resolveDeoScope(user);
 
 // ─── Internal: get a single monthly_school_reports record ─────────────────────
 const _getReportRecord = async (userId, month, year) => {
@@ -374,7 +364,7 @@ const downloadVtMonthlyReportPdf = async (req, res) => {
         `SELECT u.id FROM users u
          JOIN vt_staff_details v ON v.id = u.vt_staff_id
          JOIN mst_schools s ON s.udise_sch_code = v.udise_code
-         WHERE u.id = $1 AND s.district_cd = $2 LIMIT 1`,
+         WHERE u.id = $1 AND s.district_cd = $2${blockSql(deo)} LIMIT 1`,
         [user_id, deo.district_cd]
       );
       if (!check.rows.length) {
@@ -631,7 +621,7 @@ const downloadDeoVtMonthlyExcel = async (req, res) => {
       JOIN roles r ON r.id = u.role_id AND r.name = 'vocational_teacher'
       JOIN vt_staff_details v ON v.id = u.vt_staff_id
       JOIN mst_schools s ON s.udise_sch_code = v.udise_code
-      WHERE u.is_active = TRUE AND s.district_cd = $1
+      WHERE u.is_active = TRUE AND s.district_cd = $1${blockSql(deo)}
       ORDER BY v.school_name, v.vt_name
     `, [deo.district_cd]);
     if (!vtResult.rows.length) {
@@ -681,7 +671,7 @@ const getMonthlyVtReportsList = async (req, res) => {
       const deo = await _getDeoProfile(req.user);
       if (!deo) return res.status(403).json({ status: false, message: 'DEO profile not found.' });
       queryArgs.push(deo.district_cd);
-      whereClauses.push(`s.district_cd = $${queryArgs.length}`);
+      whereClauses.push(`s.district_cd = $${queryArgs.length}${blockSql(deo)}`);
     } else if (roleName === 'vocational_teacher_provider') {
       const vtpId = req.user.vtp_id;
       if (vtpId) {
@@ -805,7 +795,7 @@ const getDashboardPendingCounts = async (req, res) => {
       if (hmUdise) { queryArgs.push(hmUdise); scopeWhere = `AND v.udise_code = $${queryArgs.length}`; }
     } else if (roleName === 'deo') {
       const deo = await _getDeoProfile(req.user);
-      if (deo) { queryArgs.push(deo.district_cd); scopeWhere = `AND s.district_cd = $${queryArgs.length}`; }
+      if (deo) { queryArgs.push(deo.district_cd); scopeWhere = `AND s.district_cd = $${queryArgs.length}${blockSql(deo)}`; }
     } else if (roleName === 'vocational_teacher_provider') {
       const vtpId = req.user.vtp_id;
       if (vtpId) { queryArgs.push(vtpId); scopeWhere = `AND v.vtp_id = $${queryArgs.length}`; }
@@ -1167,7 +1157,7 @@ const approveMonthlyReportBulk = async (req, res) => {
       const deo = await _getDeoProfile(req.user);
       if (!deo) return res.status(403).json({ status: false, message: 'DEO profile not found.' });
       params.push(parseInt(deo.district_cd, 10));
-      query += ` AND s.district_cd = $${params.length}`;
+      query += ` AND s.district_cd = $${params.length}${blockSql(deo)}`;
     } else if (role_name === 'vocational_teacher_provider' || role_name === 'vtp') {
       if (req.user.vtp_id) {
         params.push(parseInt(req.user.vtp_id, 10));

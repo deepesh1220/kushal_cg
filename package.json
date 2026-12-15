@@ -12,6 +12,8 @@
 
     "dev": "nodemon src/app.js",
 
+    "sync:schools": "node src/scripts/syncSchools.js",
+
     "test": "echo \"Error: no test specified\" && exit 1"
 
   },

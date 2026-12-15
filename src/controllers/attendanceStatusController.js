@@ -1,6 +1,7 @@
 const { pool } = require('../config/db');
 const User = require('../models/User');
 const { getISTDate } = require('../utils/timeUtils');
+const { resolveDeoScope } = require('../utils/deoScope');
 
 const STATUS_CONDITIONS = {
   present: `attendance_status IN ('present', 'late', 'half_day')`,
@@ -22,11 +23,15 @@ const resolveScope = async (req, role) => {
   }
   const user = await User.findById(req.user.id);
   if (!user) throw Object.assign(new Error('User not found.'), { statusCode: 404 });
-  let deo = null;
-  if (user.email) deo = (await pool.query('SELECT district_cd, district_name FROM mst_deo WHERE email = $1 LIMIT 1', [user.email])).rows[0];
-  if (!deo && user.phone) deo = (await pool.query('SELECT district_cd, district_name FROM mst_deo WHERE mobile = $1 LIMIT 1', [user.phone])).rows[0];
+  const deo = await resolveDeoScope(user);
   if (!deo?.district_cd) throw Object.assign(new Error('Your account is not linked to a district.'), { statusCode: 400 });
-  return { role, districtCd: Number(deo.district_cd), districtName: deo.district_name || '' };
+  return {
+    role,
+    districtCd: Number(deo.district_cd),
+    districtName: deo.district_name || '',
+    blockCd: deo.block_cd ? Number(deo.block_cd) : null,
+    blockName: deo.block_name || '',
+  };
 };
 
 const parseOptionalCode = (value, name) => {
@@ -59,7 +64,7 @@ const buildCte = (scope, query) => {
   if (scope.role === 'headmaster') add(scope.udiseCode, 'CAST(s.udise_sch_code AS TEXT) = TRIM(?::text)');
 
   const districtCd = scope.role === 'deo' ? scope.districtCd : parseOptionalCode(query.district_cd, 'district_cd');
-  const blockCd = scope.role === 'headmaster' ? null : parseOptionalCode(query.block_cd, 'block_cd');
+  const blockCd = scope.role === 'headmaster' ? null : (scope.blockCd || parseOptionalCode(query.block_cd, 'block_cd'));
   if (scope.role === 'vtp' && districtCd) add(districtCd, 's.district_cd = ?');
   if (blockCd) add(blockCd, 's.block_cd = ?');
   const attendanceDateParam = '$1';
@@ -165,7 +170,8 @@ const createAttendanceStatusHandlers = (role) => ({
         const vtpJoin = role === 'vtp' ? `JOIN vt_staff_details v ON v.udise_code::text=s.udise_sch_code::text` : '';
         const vtpWhere = role === 'vtp' ? `AND TRIM(v.vtp_id)=TRIM($1::text)` : '';
         const districtParam = role === 'vtp' ? '$2' : '$1';
-        result = await pool.query(`SELECT DISTINCT s.block_cd, s.block_name FROM mst_schools s ${vtpJoin} WHERE s.district_cd=${districtParam} ${vtpWhere} AND s.vtp=1 ORDER BY s.block_name`, values);
+        const blockOnly = scope.blockCd ? ` AND s.block_cd=${Number(scope.blockCd)}` : '';
+        result = await pool.query(`SELECT DISTINCT s.block_cd, s.block_name FROM mst_schools s ${vtpJoin} WHERE s.district_cd=${districtParam} ${vtpWhere}${blockOnly} AND s.vtp=1 ORDER BY s.block_name`, values);
       }
       return res.json({ status: true, data: result?.rows || [] });
     } catch (error) { return sendError(res, error, 'fetching attendance location options'); }

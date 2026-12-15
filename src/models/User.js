@@ -75,6 +75,7 @@ const User = {
         u.udise_code, u.organization_name, u.vtp_id,
         u.latitude, u.longitude, u.school_open_time, u.school_close_time,
         u.device_id_hash, u.device_bound_at, u.device_updated_at,
+        u.scope_district_cd, u.scope_block_cd,
         r.id   AS role_id,
         r.name AS role_name
       FROM users u
