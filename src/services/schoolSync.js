@@ -70,7 +70,14 @@ async function columnTypes(db) {
      WHERE table_schema = current_schema() AND table_name = 'mst_schools'
        AND column_name IN ('udise_sch_code','school_name','district_cd','district_name','block_cd','block_name','cluster_cd','cluster_name','latitude','longitude','vtp')`
   );
-  return Object.fromEntries(r.rows.map((x) => [x.column_name, x.data_type]));
+  const types = Object.fromEntries(r.rows.map((x) => [x.column_name, x.data_type]));
+  // Some imports leave `id` required with no default: a new school then has to be numbered here.
+  types.numberId = (await db.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema() AND table_name = 'mst_schools' AND column_name = 'id'
+       AND is_nullable = 'NO' AND column_default IS NULL AND is_identity = 'NO'`
+  )).rows.length > 0;
+  return types;
 }
 
 // A code the column cannot hold (a 10-digit cluster code in an int column) is left out, so the school keeps its own
@@ -124,10 +131,13 @@ async function applyPage(db, types, schools) {
   const insertCols = ['udise_sch_code', col('school_name'), has('district_cd') && 'district_cd', col('district_name'),
     has('block_cd') && 'block_cd', col('block_name'), has('cluster_cd') && 'cluster_cd', col('cluster_name'),
     has('latitude') && 'latitude', has('longitude') && 'longitude'].filter(Boolean);
+  // max+1 is safe: only the sync adds schools, one run at a time (advisory lock).
+  const idCol = types.numberId ? 'id, ' : '';
+  const idVal = types.numberId ? '(SELECT COALESCE(MAX(id::text::numeric), 0) FROM mst_schools) + row_number() OVER (), ' : '';
   const inserted = await db.query(
     `WITH f AS (${feed})
-     INSERT INTO mst_schools (${insertCols.join(', ')}${has('vtp') ? ', vtp' : ''})
-     SELECT ${insertCols.map((c) => `f.${c}`).join(', ')}${has('vtp') ? ', 0' : ''}
+     INSERT INTO mst_schools (${idCol}${insertCols.join(', ')}${has('vtp') ? ', vtp' : ''})
+     SELECT ${idVal}${insertCols.map((c) => `f.${c}`).join(', ')}${has('vtp') ? ', 0' : ''}
      FROM f WHERE NOT EXISTS (SELECT 1 FROM mst_schools m WHERE m.udise_sch_code = f.udise_sch_code)
      RETURNING 1`,
     params
@@ -198,4 +208,4 @@ const listRuns = async (limit = 10) => (await pool.query(
    FROM school_sync_runs ORDER BY id DESC LIMIT $1`, [limit]
 )).rows;
 
-module.exports = { runSchoolSync, listRuns, isConfigured };
+module.exports = { applyPage, columnTypes, runSchoolSync, listRuns, isConfigured };
