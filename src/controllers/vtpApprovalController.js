@@ -491,8 +491,8 @@ const updateVtMobileRequestStatus = async (req, res) => {
 };
 
 // ─── Internal helper ──────────────────────────────────────────────────────────
-// Validates that the VT being approved/rejected belongs to the VTP's organization
-// using the canonical VTP ID stored on the VT master record.
+// Validates ownership by resolving the logged-in VTP's active master record,
+// then comparing its vtp_id with the VT master record's vtp_id.
 // super_admin and admin skip this check.
 const _validateVtBelongsToVtp = async (vtUserId, vtpUser) => {
   if (['super_admin', 'admin'].includes(vtpUser.role_name)) return null;
@@ -504,29 +504,45 @@ const _validateVtBelongsToVtp = async (vtUserId, vtpUser) => {
     };
   }
 
-  const vtpId = String(vtpUser.vtp_id || '').trim();
-  if (!vtpId) {
-    return {
-      status: 400,
-      body: { status: false, message: 'Your VTP account is not linked to a VTP ID. Contact administrator.' },
-    };
-  }
+  const [vtpResult, vtResult] = await Promise.all([
+    pool.query(`
+      SELECT provider.vtp_id
+      FROM users AS logged_in_user
+      JOIN roles session_role ON session_role.id = logged_in_user.role_id
+        AND session_role.name = $2
+      JOIN vtp provider
+        ON TRIM(provider.vtp_id::text) = TRIM(logged_in_user.vtp_id::text)
+       AND provider.status = 'active'
+      WHERE logged_in_user.id = $1
+      ORDER BY provider.id
+      LIMIT 1
+    `, [vtpUser.id, VTP_ROLE_NAME]),
+    pool.query(`
+      SELECT v.vtp_id
+      FROM users u
+      JOIN roles r ON r.id = u.role_id AND r.name = 'vocational_teacher'
+      JOIN vt_staff_details v ON v.id = u.vt_staff_id
+      WHERE u.id = $1
+    `, [vtUserId]),
+  ]);
 
-  const result = await pool.query(`
-    SELECT v.vtp_id
-    FROM users u
-    JOIN vt_staff_details v ON v.id = u.vt_staff_id
-    WHERE u.id = $1
-  `, [vtUserId]);
-
-  if (!result.rows.length) {
+  if (!vtResult.rows.length) {
     return {
       status: 404,
       body: { status: false, message: 'Vocational Trainer not found.' },
     };
   }
 
-  if (String(result.rows[0].vtp_id || '').trim() !== vtpId) {
+  const vtpId = String(vtpResult.rows[0]?.vtp_id || '').trim();
+  if (!vtpId) {
+    return {
+      status: 403,
+      body: { status: false, message: 'Your VTP account is not linked to an active VTP master record. Contact administrator.' },
+    };
+  }
+
+  const vtVtpId = String(vtResult.rows[0].vtp_id || '').trim();
+  if (!vtVtpId || vtVtpId !== vtpId) {
     return {
       status: 403,
       body: {
