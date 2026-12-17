@@ -221,8 +221,8 @@ const User = {
     return result.rows;
   },
 
-  // ─── Get VTs assigned to a specific VTP (by vtp_id) ────────────────────────
-  // Used by VTP user to see VTs they own based on matching vtp_id
+  // ─── Get VTs assigned to a specific VTP (by master vtp_id) ─────────────────
+  // vt_staff_details.vtp_id is the canonical owner; users.vtp_id can be stale.
   async findVtsByVtpId(vtpId) {
     const result = await pool.query(`
       SELECT
@@ -233,7 +233,7 @@ const User = {
         v.vtp_name, v.trade, v.vt_aadhar, v.udise_code, v.vtp_id
       FROM users u
       JOIN vt_staff_details v ON v.id = u.vt_staff_id
-      WHERE TRIM(COALESCE(u.vtp_id, v.vtp_id)) = TRIM($1)
+      WHERE TRIM(COALESCE(v.vtp_id::text, '')) = TRIM($1::text)
       ORDER BY u.created_at DESC
     `, [vtpId]);
     return result.rows;

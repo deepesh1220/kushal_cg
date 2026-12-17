@@ -102,14 +102,15 @@ const getDashboardCounts = async (req, res) => {
   try {
     const [schoolsRes, vtpRes, deoRes, vtStaffRes, vtTradeRes, vtSummary] = await Promise.all([
       pool.query('SELECT COUNT(*) AS count FROM mst_schools where vtp = 1'),
-      pool.query('SELECT COUNT(*) AS count FROM vtp'),
+      pool.query('SELECT COUNT(*) AS count FROM vtp WHERE COALESCE(is_test, FALSE) = FALSE'),
       pool.query('SELECT COUNT(*) AS count FROM mst_deo'),
-      pool.query('SELECT COUNT(*) AS count FROM vt_staff_details'),
+      pool.query('SELECT COUNT(*) AS count FROM vt_staff_details WHERE COALESCE(is_test, FALSE) = FALSE'),
       pool.query(`
         SELECT COUNT(DISTINCT LOWER(TRIM(trade))) FILTER (
           WHERE NULLIF(TRIM(trade), '') IS NOT NULL
         ) AS count
         FROM vt_staff_details
+        WHERE COALESCE(is_test, FALSE) = FALSE
       `),
       getVtDashboardSummary({ role: 'admin' }),
     ]);
@@ -485,7 +486,7 @@ const getTrackingVtsByView = async (req, res, view) => {
   const blockCd = parseInt(req.query.block_cd, 10);
   const clusterCd = parseInt(req.query.cluster_cd, 10);
   const params = [];
-  const conditions = [];
+  const conditions = ['COALESCE(v.is_test, FALSE) = FALSE'];
 
   let fromClause = `
     FROM vt_staff_details v

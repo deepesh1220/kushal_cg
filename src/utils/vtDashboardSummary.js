@@ -30,6 +30,7 @@ const getVtDashboardSummary = async ({ role, vtpId, udiseCode, districtCd, block
       LEFT JOIN mst_schools s
         ON CAST(s.udise_sch_code AS TEXT) = CAST(v.udise_code AS TEXT)
       WHERE ${scopeCondition}
+        ${role === 'vtp' ? '' : 'AND COALESCE(v.is_test, FALSE) = FALSE'}
     ), registered_staff AS (
       SELECT ss.id
       FROM scoped_staff ss

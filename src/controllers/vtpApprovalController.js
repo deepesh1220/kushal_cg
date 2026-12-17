@@ -492,7 +492,7 @@ const updateVtMobileRequestStatus = async (req, res) => {
 
 // ─── Internal helper ──────────────────────────────────────────────────────────
 // Validates that the VT being approved/rejected belongs to the VTP's organization
-// (matched via vt_staff_details.vtp_name === vtp.organization_name).
+// using the canonical VTP ID stored on the VT master record.
 // super_admin and admin skip this check.
 const _validateVtBelongsToVtp = async (vtUserId, vtpUser) => {
   if (['super_admin', 'admin'].includes(vtpUser.role_name)) return null;
@@ -504,16 +504,16 @@ const _validateVtBelongsToVtp = async (vtUserId, vtpUser) => {
     };
   }
 
-  const vtpName = vtpUser.organization_name;
-  if (!vtpName) {
+  const vtpId = String(vtpUser.vtp_id || '').trim();
+  if (!vtpId) {
     return {
       status: 400,
-      body: { status: false, message: 'Your VTP account is not linked to a vtp_name. Contact administrator.' },
+      body: { status: false, message: 'Your VTP account is not linked to a VTP ID. Contact administrator.' },
     };
   }
 
   const result = await pool.query(`
-    SELECT v.vtp_name
+    SELECT v.vtp_id
     FROM users u
     JOIN vt_staff_details v ON v.id = u.vt_staff_id
     WHERE u.id = $1
@@ -526,7 +526,7 @@ const _validateVtBelongsToVtp = async (vtUserId, vtpUser) => {
     };
   }
 
-  if (normalizeVtpName(result.rows[0].vtp_name) !== normalizeVtpName(vtpName)) {
+  if (String(result.rows[0].vtp_id || '').trim() !== vtpId) {
     return {
       status: 403,
       body: {

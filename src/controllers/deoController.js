@@ -160,6 +160,7 @@ const getDeoDashboardCounts = async (req, res) => {
       FROM vt_staff_details v
       JOIN mst_schools s ON v.udise_code = s.udise_sch_code
       WHERE s.vtp = 1 AND s.district_cd = $1${blockSql(deo)}
+        AND COALESCE(v.is_test, FALSE) = FALSE
     `, [districtCd]);
     const totalVts = Number(vtsResult.rows[0].total_vts || 0);
 

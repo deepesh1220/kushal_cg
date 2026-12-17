@@ -50,6 +50,9 @@ const initDB = async () => {
         ADD COLUMN IF NOT EXISTS is_active                 BOOLEAN NOT NULL DEFAULT TRUE,
         ADD COLUMN IF NOT EXISTS updated_at               TIMESTAMPTZ DEFAULT NOW();
 
+      ALTER TABLE vt_staff_details
+        ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE;
+
       ALTER TABLE vt_staff_details DROP CONSTRAINT IF EXISTS vt_staff_details_mobile_approval_status_check;
       ALTER TABLE vt_staff_details ADD CONSTRAINT vt_staff_details_mobile_approval_status_check
         CHECK (vtp_mobile_approved_status IN ('pending','approved','rejected'));
@@ -739,7 +742,8 @@ const initDB = async () => {
     // Ensure vtp_id column exists on vtp table
     await client.query(`
       ALTER TABLE vtp
-        ADD COLUMN IF NOT EXISTS vtp_id CHAR(2);
+        ADD COLUMN IF NOT EXISTS vtp_id CHAR(2),
+        ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE;
     `);
 
     // ─────────────────────────────────────────────────────────

@@ -15,7 +15,7 @@ const {
   updateVtAttendance,
   getDashboardCounts,
 } = require('../controllers/headmasterController');
-const { authenticate, authorize } = require('../middleware/authMiddleware');
+const { authenticate, authorize, authorizeRole } = require('../middleware/authMiddleware');
 const { createAttendanceStatusHandlers, markCurrentDayAbsent } = require('../controllers/attendanceStatusController');
 const headmasterAttendance = createAttendanceStatusHandlers('headmaster');
 
@@ -35,7 +35,7 @@ router.post('/school',    /* authenticate, */ getSchoolDetails);
 // Must be defined BEFORE /:teacher_code to prevent Express treating 'leaves' as a param
 router.get('/leaves', authenticate, authorize('leave:view_all'), getSchoolLeaves);
 router.patch('/leave-cancellation/:cancellationRequestId/approve', authenticate, authorize('leave:approve'), approveLeaveCancellationByHm);
-router.post('/vt-list', authenticate, getVtList);
+router.post('/vt-list', authenticate, authorizeRole('headmaster'), getVtList);
 router.post('/mark-vt-attendance', authenticate, authorize('attendance:create_others'), markVtAttendance);
 router.put('/update-vt-attendance/:id', authenticate, authorize('attendance:create_others'), updateVtAttendance);
 

@@ -26,12 +26,20 @@ const { authenticate, authorize } = require('../middleware/authMiddleware');
 const vtpAttendance = require('../controllers/attendanceStatusController').createAttendanceStatusHandlers('vtp');
 
 router.use(authenticate);
+const authorizeVtpApproval = (req, res, next) => {
+  const role = req.user?.role_name;
+  if (['admin', 'super_admin'].includes(role)) return next();
+  if (role === 'vocational_teacher_provider' && (req.user.permissions || []).includes('vt:approve_vtp')) {
+    return next();
+  }
+  return res.status(403).json({ status: false, message: 'You are not authorized to access VTP approval data.' });
+};
 router.get('/attendance-status', authorize('vt:approve_vtp'), vtpAttendance.getStatus);
 router.get('/attendance-status/vts', authorize('vt:approve_vtp'), vtpAttendance.getVts);
 router.get('/attendance-status/options', authorize('vt:approve_vtp'), vtpAttendance.getOptions);
 
 // VTP & admin — view VTs scoped to their organization (?status=all|pending|accepted|rejected)
-router.get('/vts', authorize('vt:approve_vtp'), getVtpScopedVts);
+router.get('/vts', authorizeVtpApproval, getVtpScopedVts);
 router.get('/dashboard/counts', authorize('vt:approve_vtp'), getVtpDashboardCounts);
 router.get('/schools/options', authorize('vt:approve_vtp'), getVtpSchoolOptions);
 router.get('/schools', authorize('vt:approve_vtp'), getVtpSchools);
@@ -49,10 +57,10 @@ router.get('/vt-mobile-update-requests', authorize('vt:approve_vtp'), getVtMobil
 router.patch('/vt-mobile-update-requests/:staffId/status', authorize('vt:approve_vtp'), updateVtMobileRequestStatus);
 
 // VTP & admin — approve a VT (VTP layer)
-router.patch('/:userId/approve', authorize('vt:approve_vtp'), approveVtByVtp);
+router.patch('/:userId/approve', authorizeVtpApproval, approveVtByVtp);
 
 // VTP & admin — reject a VT (VTP layer)
-router.patch('/:userId/reject', authorize('vt:approve_vtp'), rejectVtByVtp);
+router.patch('/:userId/reject', authorizeVtpApproval, rejectVtByVtp);
 
 // ── Leave Management by VTP ──────────────────────────────────────────────────
 
