@@ -2,6 +2,40 @@ const { pool } = require('../config/db');
 const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
 const { parseCoordinates } = require('../utils/locationUtils');
 const { getISTDate, toIST } = require('../utils/timeUtils');
+const {
+  parseApprovalFilters,
+  validateApprovalLocation,
+  getVtRegistrationApprovalSummary,
+  getVtRegistrationApprovalList,
+} = require('../utils/vtRegistrationApprovals');
+
+const getVtRegistrationApprovalSummaryAdmin = async (req, res) => {
+  try {
+    const parsed = parseApprovalFilters(req.query);
+    if (parsed.error) return res.status(400).json({ status: false, message: parsed.error });
+    const locationError = await validateApprovalLocation(parsed.districtCd, parsed.blockCd);
+    if (locationError) return res.status(400).json({ status: false, message: locationError });
+    const data = await getVtRegistrationApprovalSummary(parsed);
+    return res.status(200).json({ status: true, data });
+  } catch (error) {
+    console.error('getVtRegistrationApprovalSummaryAdmin error:', error.message);
+    return res.status(500).json({ status: false, message: 'Unable to load VT approval summary.' });
+  }
+};
+
+const getVtRegistrationApprovalListAdmin = async (req, res) => {
+  try {
+    const parsed = parseApprovalFilters(req.query);
+    if (parsed.error) return res.status(400).json({ status: false, message: parsed.error });
+    const locationError = await validateApprovalLocation(parsed.districtCd, parsed.blockCd);
+    if (locationError) return res.status(400).json({ status: false, message: locationError });
+    const result = await getVtRegistrationApprovalList({ ...parsed, page: req.query.page, limit: req.query.limit });
+    return res.status(200).json({ status: true, ...result });
+  } catch (error) {
+    console.error('getVtRegistrationApprovalListAdmin error:', error.message);
+    return res.status(500).json({ status: false, message: 'Unable to load VT approval list.' });
+  }
+};
 
 const parseAttendanceDate = (value) => {
   const today = getISTDate();
@@ -1322,6 +1356,8 @@ const getDeoList = async (req, res) => {
 };
 
 module.exports = {
+  getVtRegistrationApprovalSummaryAdmin,
+  getVtRegistrationApprovalListAdmin,
   getDashboardCounts,
   getAttendanceStatus,
   getAttendanceStatusVts,

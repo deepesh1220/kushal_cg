@@ -15,6 +15,9 @@ router.get('/attendance-status/options', authorize('attendance:view_all'), deoAt
 // Using authorize('users:view') as a placeholder; adjust as needed.
 router.get('/schools-vts', authorizeRole('deo'), authorize('attendance:view_all'), deoController.getSchoolsAndVts);
 router.get('/dashboard-counts', authorize('attendance:view_all'), deoController.getDeoDashboardCounts);
+router.get('/vt-registration-approvals/locations', authorizeRole('deo'), authorize('attendance:view_all'), deoController.getVtRegistrationApprovalLocations);
+router.get('/vt-registration-approvals/summary', authorizeRole('deo'), authorize('attendance:view_all'), deoController.getVtRegistrationApprovalSummaryDeo);
+router.get('/vt-registration-approvals', authorizeRole('deo'), authorize('attendance:view_all'), deoController.getVtRegistrationApprovalListDeo);
 router.get('/school-reports', authorize('attendance:view_all'), deoController.getSchoolReports);
 router.get('/vtps', authorize('attendance:view_all'), deoController.getDistrictVtpList);
 router.get('/vt-teachers', authorizeRole('deo'), authorize('attendance:view_all'), deoController.getDistrictVtTeachers);

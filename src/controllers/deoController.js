@@ -2,6 +2,12 @@ const { pool } = require('../config/db');
 const User = require('../models/User');
 const { getVtDashboardSummary } = require('../utils/vtDashboardSummary');
 const { resolveDeoScope, blockSql } = require('../utils/deoScope');
+const {
+  parseApprovalFilters,
+  validateApprovalLocation,
+  getVtRegistrationApprovalSummary,
+  getVtRegistrationApprovalList,
+} = require('../utils/vtRegistrationApprovals');
 
 const getPaginationParams = (query, defaultLimit = 10, maxLimit = 100) => {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
@@ -14,6 +20,97 @@ const resolveDeoProfile = async (userId) => {
   const user = await User.findById(userId);
   if (!user) return { user: null, deo: null };
   return { user, deo: await resolveDeoScope(user) };
+};
+
+const resolveApprovalScope = async (req, res) => {
+  const { user, deo } = await resolveDeoProfile(req.user.id);
+  if (!user) {
+    res.status(404).json({ status: false, message: 'User not found.' });
+    return null;
+  }
+  if (!deo) {
+    res.status(403).json({ status: false, message: 'DEO profile not found.' });
+    return null;
+  }
+  const parsed = parseApprovalFilters(req.query);
+  if (parsed.error) {
+    res.status(400).json({ status: false, message: parsed.error });
+    return null;
+  }
+  if (parsed.districtCd && Number(parsed.districtCd) !== Number(deo.district_cd)) {
+    res.status(403).json({ status: false, message: 'You can only view VT approvals in your assigned district.' });
+    return null;
+  }
+  if (deo.block_cd && parsed.blockCd && Number(parsed.blockCd) !== Number(deo.block_cd)) {
+    res.status(403).json({ status: false, message: 'You can only view VT approvals in your assigned block.' });
+    return null;
+  }
+  const blockCd = deo.block_cd || parsed.blockCd;
+  const locationError = await validateApprovalLocation(deo.district_cd, blockCd);
+  if (locationError) {
+    res.status(400).json({ status: false, message: locationError });
+    return null;
+  }
+  return { deo, filters: { districtCd: deo.district_cd, blockCd } };
+};
+
+const getVtRegistrationApprovalLocations = async (req, res) => {
+  try {
+    const { deo } = await resolveDeoProfile(req.user.id);
+    if (!deo) return res.status(403).json({ status: false, message: 'DEO profile not found.' });
+    const params = [deo.district_cd];
+    let blockFilter = '';
+    if (deo.block_cd) {
+      params.push(deo.block_cd);
+      blockFilter = ` AND block_cd = $${params.length}`;
+    }
+    const result = await pool.query(`
+      SELECT DISTINCT block_cd, block_name
+      FROM mst_block
+      WHERE district_cd = $1${blockFilter}
+      ORDER BY block_name ASC
+    `, params);
+    return res.status(200).json({
+      status: true,
+      data: {
+        district_cd: deo.district_cd,
+        district_name: deo.district_name,
+        block_cd: deo.block_cd || null,
+        blocks: result.rows,
+      },
+    });
+  } catch (error) {
+    console.error('getVtRegistrationApprovalLocations error:', error.message);
+    return res.status(500).json({ status: false, message: 'Unable to load DEO approval filters.' });
+  }
+};
+
+const getVtRegistrationApprovalSummaryDeo = async (req, res) => {
+  try {
+    const scope = await resolveApprovalScope(req, res);
+    if (!scope) return;
+    const data = await getVtRegistrationApprovalSummary(scope.filters);
+    return res.status(200).json({ status: true, data });
+  } catch (error) {
+    console.error('getVtRegistrationApprovalSummaryDeo error:', error.message);
+    return res.status(500).json({ status: false, message: 'Unable to load VT approval summary.' });
+  }
+};
+
+const getVtRegistrationApprovalListDeo = async (req, res) => {
+  try {
+    const scope = await resolveApprovalScope(req, res);
+    if (!scope) return;
+    const result = await getVtRegistrationApprovalList({
+      ...scope.filters,
+      page: req.query.page,
+      limit: req.query.limit,
+    });
+    return res.status(200).json({ status: true, ...result });
+  } catch (error) {
+    console.error('getVtRegistrationApprovalListDeo error:', error.message);
+    return res.status(500).json({ status: false, message: 'Unable to load VT approval list.' });
+  }
 };
 
 // GET /api/deo/schools-vts
@@ -820,6 +917,9 @@ const getDistrictTrades = async (req, res) => {
 };
 
 module.exports = {
+  getVtRegistrationApprovalLocations,
+  getVtRegistrationApprovalSummaryDeo,
+  getVtRegistrationApprovalListDeo,
   getSchoolsAndVts,
   getDeoDashboardCounts,
   getSchoolReports,

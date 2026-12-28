@@ -10,6 +10,8 @@ router.use(authenticate);
 
 // ── Admin routes go here ───────────────────────────────────────────────────────
 router.get('/dashboard-counts', authorize('users:view'), adminController.getDashboardCounts);
+router.get('/vt-registration-approvals/summary', authorize('users:view'), adminController.getVtRegistrationApprovalSummaryAdmin);
+router.get('/vt-registration-approvals', authorize('users:view'), adminController.getVtRegistrationApprovalListAdmin);
 router.get('/attendance-status', authorize('users:view'), adminController.getAttendanceStatus);
 router.get('/attendance-status/vts', authorize('users:view'), adminController.getAttendanceStatusVts);
 router.get('/attendance-status/district-summary', authorize('users:view'), adminController.getAttendanceDistrictSummary);
